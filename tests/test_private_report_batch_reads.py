@@ -86,6 +86,57 @@ def test_reads_each_required_batch_payload_once_without_row_amplification(reader
     repo.conn.close()
 
 
+def test_proof_reads_each_batch_once_beyond_request_cache_capacity(monkeypatch):
+    repo = make_repo(batches=12, samples=2)
+    reads = []
+    queries = []
+    original = staging._read_batch_samples
+    cache = staging.RequestBatchSamples(repo)
+
+    def counted(repo, batch_key):
+        reads.append(batch_key)
+        return original(repo, batch_key)
+
+    monkeypatch.setattr(staging, "_read_batch_samples", counted)
+    repo.conn.set_trace_callback(queries.append)
+    proof = staging.accepted_watch_identity_by_key(
+        repo, NOW, APPROVED, batch_samples=cache)
+    repo.conn.set_trace_callback(None)
+    assert len(proof) == 12 * 2 * 4
+    assert len(reads) == len(set(reads)) == 12
+    assert len(cache.samples) == cache._MAX_BATCHES
+    proof_query = next(sql for sql in queries if sql.startswith(
+        "SELECT r.batch_key,r.record_index,r.fingerprint,r.metric,l.core_event_key"))
+    plan = [row[3] for row in repo.conn.execute("EXPLAIN QUERY PLAN " + proof_query)]
+    assert not any("TEMP B-TREE" in step for step in plan)
+
+    # Reproduce the prior SQL traversal against the same synthetic records.
+    # Compare identities and the user-facing report, not only query counts.
+    connection = repo.conn
+
+    class PriorOrderConnection:
+        def __getattr__(self, name):
+            return getattr(connection, name)
+
+        def execute(self, sql, parameters=()):
+            if "ORDER BY r.batch_key, r.record_index" in sql:
+                sql = sql.replace(" ORDER BY r.batch_key, r.record_index", "")
+                sql = sql.replace(
+                    " INDEXED BY sqlite_autoindex_health_os_tuanhdo_records_1", "")
+            return connection.execute(sql, parameters)
+
+    repo.conn = PriorOrderConnection()
+    try:
+        prior_proof = staging.accepted_watch_identity_by_key(repo, NOW, APPROVED)
+    finally:
+        repo.conn = connection
+    assert proof == prior_proof
+    health = repo._load_health(NOW)
+    assert build_private_report(health, NOW, watch_identity_by_key=proof) == build_private_report(
+        health, NOW, watch_identity_by_key=prior_proof)
+    repo.conn.close()
+
+
 def test_report_read_does_not_change_database():
     repo = make_repo()
     before = list(repo.conn.iterdump())

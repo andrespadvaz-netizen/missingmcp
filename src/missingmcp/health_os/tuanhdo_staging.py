@@ -354,10 +354,16 @@ def accepted_watch_identity_by_key(
     rows = repo.conn.execute(
         "SELECT r.batch_key,r.record_index,r.fingerprint,r.metric,l.core_event_key "
         "FROM health_os_tuanhdo_records r "
+        "INDEXED BY sqlite_autoindex_health_os_tuanhdo_records_1 "
         "JOIN health_os_tuanhdo_promotion_links l ON l.batch_key=r.batch_key "
         "AND l.record_index=r.record_index "
         "JOIN health_os_tuanhdo_batches b ON b.batch_key=r.batch_key "
-        f"WHERE r.disposition='accepted' AND r.metric IN ({placeholders})", metrics)
+        # Keep each batch's linked rows together. The request cache is deliberately
+        # bounded to eight batches; metric-order scans revisit and reparse old
+        # encrypted batches once per metric when more than eight are present.
+        # The existing primary-key index streams this order without a temp sort.
+        f"WHERE r.disposition='accepted' AND r.metric IN ({placeholders}) "
+        "ORDER BY r.batch_key, r.record_index", metrics)
     if batch_samples is not None:
         batch_samples.check(repo)
     parsed: dict[str, dict[int, Sample]] = {}
