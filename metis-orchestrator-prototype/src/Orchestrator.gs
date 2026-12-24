@@ -1006,6 +1006,9 @@ var Orchestrator = (function () {
         provider: runtime.active_provider ||
           (e.details && e.details.provider ? e.details.provider : null),
         stage: runtime.stage,
+        http_status: e.code === Errors.CODES.PROVIDER && e.details &&
+          Number.isInteger(e.details.status) && e.details.status >= 400 && e.details.status <= 599
+          ? e.details.status : null,
         cost_status: runtime.cost_known ? 'KNOWN' : 'UNKNOWN',
         next_action: {
           applicable: false,
