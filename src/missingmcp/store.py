@@ -57,7 +57,8 @@ CREATE TABLE IF NOT EXISTS oauth_clients (
     client_secret_hash TEXT NOT NULL,
     redirect_uris      TEXT NOT NULL,
     client_name        TEXT,
-    created_at         TEXT DEFAULT (datetime('now'))
+    created_at         TEXT DEFAULT (datetime('now')),
+    retention_protected INTEGER NOT NULL DEFAULT 0 CHECK (retention_protected IN (0, 1))
 );
 CREATE TABLE IF NOT EXISTS oauth_codes (
     code_hash             TEXT PRIMARY KEY,
@@ -157,6 +158,21 @@ def init_db(db_path: str) -> sqlite3.Connection:
     if "expires_at" not in cols:
         conn.execute("ALTER TABLE access_tokens ADD COLUMN expires_at INTEGER")
         conn.commit()
+    # Pre-marker registrations have no trustworthy historical auth evidence.
+    # Preserve them conservatively; new registrations default to unprotected.
+    # The column and backfill commit together, so a failed migration cannot
+    # reinterpret previously issued clients as abandoned on the next startup.
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        client_cols = {r[1] for r in conn.execute("PRAGMA table_info(oauth_clients)")}
+        if "retention_protected" not in client_cols:
+            conn.execute("ALTER TABLE oauth_clients ADD COLUMN retention_protected "
+                         "INTEGER NOT NULL DEFAULT 0 CHECK (retention_protected IN (0, 1))")
+            conn.execute("UPDATE oauth_clients SET retention_protected=1")
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
     if db_path not in (":memory:", ""):
         for suffix in ("", "-wal", "-shm"):
             try:
@@ -266,6 +282,10 @@ def create_access_token(conn, token_hash: str, adapter: str, account_key: str,
         "VALUES (?, ?, ?, ?, datetime('now'), ?)",
         (token_hash, adapter, account_key, client_id, expires_at),
     )
+    # A legitimate token grant permanently protects its registration, not its
+    # token: expiry/revocation applies exactly as before. Match both identifiers.
+    conn.execute("UPDATE oauth_clients SET retention_protected=1 "
+                 "WHERE client_id=? AND adapter=?", (client_id, adapter))
     conn.commit()
 
 
@@ -378,18 +398,22 @@ def get_client(conn, client_id) -> dict | None:
 
 
 def cleanup_orphan_clients(conn, older_than_seconds: int) -> int:
-    """Delete OAuth clients with no live access token that are older than the
-    cutoff — abandoned DCR registrations (directory scanners register clients
-    they never use). NOTE: real clients (Claude, ChatGPT) CACHE their
-    registration per org and re-use it for later re-authorizations, so the
-    cutoff must be generous (days, not hours) — sweeping a cached client
-    strands its users on "unknown client_id" until they remove + re-add the
-    connector. Returns rows deleted."""
+    """Sweep only old, never-authorized DCR registrations.
+
+    Registered OAuth clients may be cached after all bearer tokens expire or
+    are revoked. Preserve registrations with successful authorization evidence
+    (or unknown pre-migration history), independently of bearer lifetime.
+    Keep a defensive check for existing tokens and unexpired codes. The fixed
+    Asana client and explicit retired-adapter purge retain their prior behavior.
+    """
     cur = conn.execute(
         "DELETE FROM oauth_clients WHERE created_at < datetime('now', ?) "
-        "AND adapter != 'metis-asana' "
-        "AND NOT EXISTS (SELECT 1 FROM access_tokens t WHERE t.client_id = oauth_clients.client_id)",
-        (f"-{int(older_than_seconds)} seconds",),
+        "AND adapter != 'metis-asana' AND retention_protected=0 "
+        "AND NOT EXISTS (SELECT 1 FROM access_tokens t WHERE t.client_id = oauth_clients.client_id "
+        "AND t.adapter = oauth_clients.adapter) "
+        "AND NOT EXISTS (SELECT 1 FROM oauth_codes c WHERE c.client_id = oauth_clients.client_id "
+        "AND c.adapter = oauth_clients.adapter AND c.expires_at >= ?)",
+        (f"-{int(older_than_seconds)} seconds", int(time.time())),
     )
     conn.commit()
     return cur.rowcount
@@ -417,6 +441,10 @@ def create_code(conn, code_hash, client_id, redirect_uri, code_challenge, method
         (code_hash, adapter, client_id, redirect_uri, code_challenge, method,
          account_key, int(time.time()) + ttl),
     )
+    # Called after verified user authentication, before the code is exchanged.
+    # Keep the cached registration even if that one-time code is never redeemed.
+    conn.execute("UPDATE oauth_clients SET retention_protected=1 "
+                 "WHERE client_id=? AND adapter=?", (client_id, adapter))
     conn.commit()
 
 
