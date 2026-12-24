@@ -67,25 +67,17 @@ function registerUnitProveedoresReales() {
     }
   };
 
-  TestRunner.unit('Compatibilidad OpenAI 2026-12-24', 'snapshot exacto y tarifa sin alterar histórico', function(t) {
-    var old = {OPENAI:{'gpt-5':{input_per_1k:0.00125,output_per_1k:0.01}},
-      ANTHROPIC:{'claude-sonnet-5':{input_per_1k:0.002,output_per_1k:0.01}}};
-    var original = JSON.stringify(old);
-    var migrated = metisOpenAI52PricingMap_(old);
-    t.equals(JSON.stringify(old),original,'no muta el mapa original');
-    t.deepEquals(migrated.OPENAI['gpt-5'],old.OPENAI['gpt-5'],'conserva tarifa anterior');
-    t.deepEquals(migrated.ANTHROPIC,old.ANTHROPIC,'conserva Anthropic');
-    t.deepEquals(metisOpenAI52PricingMap_(migrated),migrated,'migración idempotente');
+  TestRunner.unit('Compatibilidad OpenAI 2026-12-24', 'snapshot fijado, tarifa externa y alias sin inferencia', function(t) {
     t.equals(OpenAIAdapter.create().buildRequest({system:'s',prompt:'p'},null).model,
       'gpt-5.2-2025-12-11','snapshot fijado');
-    Config._setPricing(migrated);
+    Config._setPricing({});
     try {
+      t.equals(Config.priceFor('OPENAI','gpt-5.2-2025-12-11'),null,'sin tarifa implícita en el código');
+      Config._setPricing(PRECIOS);
       t.equals(OpenAIAdapter.estimateCost({input_tokens:1000,output_tokens:1000},'gpt-5.2-2025-12-11'),0.01575,'costo estándar exacto');
       t.equals(OpenAIAdapter.estimateCost({input_tokens:1000,output_tokens:1000},'gpt-5.2'),null,'sin inferir tarifa por alias');
+      t.deepEquals(Config.priceFor('OPENAI','gpt-5'),PRECIOS.OPENAI['gpt-5'],'conserva tarifa histórica');
     } finally { Config._setPricing(null); }
-    migrated.OPENAI['gpt-5.2-2025-12-11'].input_per_1k = 0.01;
-    t.throwsCode(Errors.CODES.CONFIG,function(){metisOpenAI52PricingMap_(migrated);},'tarifa conflictiva falla cerrado');
-    t.throwsCode(Errors.CODES.CONFIG,function(){metisOpenAI52PricingMap_(null);},'mapa ausente falla cerrado');
   });
 
   TestRunner.unit('Capacidad autorizada', 'ambos proveedores usan 4096 por defecto y respetan una petición explícita', function(t) {
