@@ -687,3 +687,103 @@ async def test_operator_reviewed_receipt_unpauses_only_exact_execution(queue):
     assert answer['accounting_reconciliation']['basis'] == 'CONSERVATIVE_RUN_BUDGET_RESERVE'
     assert answer['error'] == 'PROVIDER_ERROR'
     assert answer['gateway_paused'] is False
+
+
+# Regression for the exact legacy v78 status-only receipt, not a general
+# default for absent review flags. The original local failure and raw bridge
+# result are preserved; no new run, provider call or write is dispatched.
+LEGACY_V78 = {'status':'FAILED','error':'DISPATCH_NOT_DELIVERED',
+              'cost_usd':0,'cost_known':True,'engine_execution_id':None,
+              'final_answer':None}
+LOCAL_UNCERTAIN = {'status':'FAILED','error':'TRANSPORT_UNCERTAIN',
+                   'cost_known':False,'cost_usd':None,'requires_review':True,
+                   'failure_stage':'BRIDGE_DELIVERY','engine_execution_id':None,
+                   'final_answer':None}
+
+
+@pytest.mark.asyncio
+async def test_legacy_v78_no_delivery_reconciles_once_without_reexecution(queue):
+    first = queue.create('operator', REQUEST)
+    row = queue.next(); queue.claim(row)
+    queue.finish(row, LOCAL_UNCERTAIN)
+    calls = []
+    class LegacyBridge:
+        async def call(self, action, execution, request=None):
+            calls.append((action, execution['id'], request))
+            return {'state':'DONE','result':LEGACY_V78.copy()}
+    await Worker(queue, LegacyBridge()).step()
+    answer = queue.get('operator', first['execution_id'])
+    assert calls == [('status', first['execution_id'], None)]
+    assert answer['status'] == 'FAILED'
+    assert answer['error'] == 'DISPATCH_NOT_DELIVERED'
+    assert answer['cost_known'] is True and answer['cost_usd'] == 0
+    assert answer['requires_review'] is False and not answer['context_paused']
+    assert answer['original_failure'] == LOCAL_UNCERTAIN
+    review = answer['transport_reconciliation']
+    assert review['execution_id'] == first['execution_id'] and review['seq'] == row['seq']
+    assert review['compatibility'] == 'V78_NO_DELIVERY'
+    assert review['raw_bridge_result'] == LEGACY_V78
+    assert queue.paused_execution() is None
+    assert not queue.reconcile_terminal(row, LEGACY_V78)
+    assert queue.create('operator', REQUEST)['execution_id'] == first['execution_id']
+    assert queue.next() is None
+
+
+@pytest.mark.parametrize('changes', [
+    {'requires_review':True}, {'requires_review':None},
+    {'error':'PROVIDER_ERROR'}, {'status':'COMPLETED'},
+    {'cost_known':False}, {'cost_known':1}, {'cost_usd':False},
+    {'cost_usd':None}, {'cost_usd':0.001}, {'cost_usd':float('nan')},
+    {'engine_execution_id':'engine-1'}, {'final_answer':'unexpected'},
+    {'write_plan':[]}, {'write_receipts':[]}, {'unexpected':True},
+])
+def test_legacy_v78_near_matches_remain_paused(queue, changes):
+    first = queue.create('operator', REQUEST)
+    row=queue.next(); queue.claim(row); queue.finish(row, LOCAL_UNCERTAIN)
+    assert not queue.reconcile_terminal(row, {**LEGACY_V78, **changes})
+    answer = queue.get('operator', first['execution_id'])
+    assert answer['context_paused'] and answer['cost_known'] is False
+    assert answer['error'] == 'TRANSPORT_UNCERTAIN'
+
+
+@pytest.mark.parametrize('changes', [
+    {'error':'ENGINE_INTERRUPTED'}, {'error':'DURABLE_PROVIDER_UNCERTAIN'},
+    {'failure_stage':'ENGINE_BACKGROUND_WORKER'},
+    {'engine_execution_id':'engine-1'}, {'cost_known':True},
+])
+def test_legacy_v78_cannot_reconcile_other_local_failures(queue, changes):
+    first=queue.create('operator', REQUEST)
+    row=queue.next(); queue.claim(row); queue.finish(row, {**LOCAL_UNCERTAIN, **changes})
+    assert not queue.reconcile_terminal(row, LEGACY_V78)
+    assert queue.get('operator', first['execution_id'])['context_paused']
+
+
+@pytest.mark.parametrize('field', ['engine_execution_id','final_answer','cost_usd','cost_known'])
+def test_legacy_v78_missing_required_field_remains_paused(queue, field):
+    first=queue.create('operator', REQUEST)
+    row=queue.next(); queue.claim(row); queue.finish(row, LOCAL_UNCERTAIN)
+    malformed={k:v for k,v in LEGACY_V78.items() if k != field}
+    assert not queue.reconcile_terminal(row, malformed)
+    assert queue.get('operator', first['execution_id'])['context_paused']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('mismatch', ['id','seq'])
+async def test_legacy_v78_worker_rejects_uncorrelated_bridge_reply(queue, monkeypatch, mismatch):
+    from missingmcp.metis.transport import Bridge
+    first=queue.create('operator', REQUEST)
+    row=queue.next(); queue.claim(row); queue.finish(row, LOCAL_UNCERTAIN)
+    real_client=httpx.AsyncClient
+    calls=[]
+    def response(request):
+        envelope=json.loads(request.content)
+        payload=json.loads(envelope['payload'])
+        calls.append(payload['action'])
+        assert payload['action']=='status'
+        reply={'id':row['id'],'seq':row['seq'],'state':'DONE','result':LEGACY_V78}
+        reply[mismatch]='wrong-id' if mismatch=='id' else row['seq']+1
+        return httpx.Response(200,json=reply)
+    monkeypatch.setattr(httpx,'AsyncClient',lambda **kw:real_client(transport=httpx.MockTransport(response),**kw))
+    await Worker(queue, Bridge('https://bridge.test/', 'test-signing-secret')).step()
+    assert calls == ['status']
+    assert queue.get('operator', first['execution_id'])['context_paused']
