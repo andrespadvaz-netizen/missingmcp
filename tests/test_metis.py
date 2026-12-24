@@ -787,3 +787,26 @@ async def test_legacy_v78_worker_rejects_uncorrelated_bridge_reply(queue, monkey
     await Worker(queue, Bridge('https://bridge.test/', 'test-signing-secret')).step()
     assert calls == ['status']
     assert queue.get('operator', first['execution_id'])['context_paused']
+
+
+def test_execution_89_reviewed_reserve_is_exact_and_evidence_hashed():
+    import hashlib
+    from pathlib import Path
+    from missingmcp.metis.transport import _INTERRUPTED_RECEIPTS
+    path = Path(__file__).resolve().parents[1] / "docs/metis-execution-89-accounting-evidence.json"
+    raw = path.read_bytes()
+    evidence = json.loads(raw)
+    receipt_id = "4d97e844-16ce-40e6-b5ce-00085f79467c"
+    assert (evidence["execution_id"], evidence["seq"]) == (receipt_id, 89)
+    assert evidence["operator_authorized"] is True
+    assert evidence["provider_request_id"] is None
+    assert evidence["cost_status"] == "UNKNOWN"
+    assert evidence["terminal"] == "FAILED"
+    receipt = _INTERRUPTED_RECEIPTS[(receipt_id, 89)]
+    assert receipt["evidence_sha256"] == hashlib.sha256(raw).hexdigest()
+    assert receipt["cost_usd"] == evidence["authorized_run_ceiling_usd"] == 2.0
+    assert receipt["basis"] == "CONSERVATIVE_RUN_BUDGET_RESERVE"
+    assert receipt["error"] == "PROVIDER_ERROR"
+    assert (receipt_id, 88) not in _INTERRUPTED_RECEIPTS
+    assert (receipt_id, 90) not in _INTERRUPTED_RECEIPTS
+    assert ("another-execution", 89) not in _INTERRUPTED_RECEIPTS
