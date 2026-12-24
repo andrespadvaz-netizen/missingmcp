@@ -53,6 +53,14 @@ _INTERRUPTED_RECEIPTS = {
         "basis": "CONSERVATIVE_RUN_BUDGET_RESERVE",
         "evidence_sha256": "2a2067d8451d0a7291b0a2b917eb7fce4c8591fece48e8e1d0fae738ecc000d3",
     },
+    ("4d97e844-16ce-40e6-b5ce-00085f79467c", 89): {
+        # Operator authorized full run ceiling; HTTP 404 and zero displayed usage
+        # correlate by key/time, but no per-request invoice exists. Reserve, not charge.
+        "cost_usd": 2.0,
+        "error": "PROVIDER_ERROR",
+        "basis": "CONSERVATIVE_RUN_BUDGET_RESERVE",
+        "evidence_sha256": "938e9bf5b07d6ade3422709390e30016534cd28b3f3bbab4e4df7064d986f868",
+    },
 }
 
 
