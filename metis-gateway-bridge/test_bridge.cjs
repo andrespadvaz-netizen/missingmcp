@@ -324,4 +324,44 @@ test('Known-object reconciliation uses readback only and retains prior failure',
   assert.equal(result.status,'CONFIRMED');assert.equal(result.reconciliation.prior_error,'PROVIDER_HTTP_403');
   assert.equal(call('write').result.status,'CONFIRMED');assert.equal(effects,1);assert.equal(f.level(),'LEVEL_0');
 });
+test('Terminal diagnostic is closed, bounded, survives authenticated status replay, and contains no raw arguments',()=>{
+  const f=fixture();
+  const secret='PRIVATE_PAYLOAD_SENTINEL';
+  const errors=[
+    {name:'productive.inspect',code:'AUTHORITY_DENIED',error:'PRODUCTIVE_CONTEXT_OR_DESTINATION_DENIED',source:secret},
+    {name:'productive.propose',code:'AUTHORITY_DENIED',error:'EMPTY_UPDATE',source:secret},
+    {name:'productive.propose',code:'AUTHORITY_DENIED',error:'INVALID_TEXT '+secret,source:secret},
+    {name:secret,code:secret,error:secret,source:secret},
+    {name:'asana.get',code:'READ_FAILED',error:secret,source:secret},
+    null,
+    ...Array.from({length:40},()=>({name:'productive.propose',code:'AUTHORITY_DENIED',error:'INSPECTION_REQUIRED',source:secret}))
+  ];
+  let runs=0;
+  f.context.Engine.Orchestrator.run=()=>{runs++;return {status:'REQUIRES_ANDRES',execution_id:'engine-91',
+    final_answer:'No se ejecutó escritura.',limits:{cost_known:true,estimated_cost_usd:.1},tool_errors:errors};};
+  const r=f.request();
+  assert.equal(r.state,'DONE');assert.equal(r.result.status,'REQUIRES_ANDRES');assert.equal(r.result.bridge_version,80);
+  assert.equal(r.result.write_plan_verified,false);assert.equal(r.result.tool_errors.length,32);
+  assert.deepEqual(JSON.parse(JSON.stringify(r.result.tool_errors.slice(0,6))),[
+    {name:'productive.inspect',code:'PRODUCTIVE_CONTEXT_OR_DESTINATION_DENIED'},
+    {name:'productive.propose',code:'EMPTY_UPDATE'},
+    {name:'productive.propose',code:'AUTHORITY_DENIED'},
+    {name:'UNKNOWN_TOOL',code:'UNKNOWN_ERROR'},
+    {name:'asana.get',code:'READ_FAILED'},
+    {name:'UNKNOWN_TOOL',code:'UNKNOWN_ERROR'}
+  ]);
+  assert.ok(r.result.tool_errors.every(e=>Object.keys(e).sort().join(',')==='code,name'));
+  assert.ok(!JSON.stringify(r).includes(secret));assert.equal(f.level(),'LEVEL_0');assert.equal(runs,1);
+  const again=f.request(1,'status');
+  assert.deepEqual(again.result.tool_errors,r.result.tool_errors);assert.equal(runs,1);
+  assert.ok(!Object.keys(f.data).some(k=>/^durable_\d+$/.test(k)));
+});
+test('Missing and malformed diagnostic lists are safe and do not affect completed status',()=>{
+  const f=fixture();
+  for (const value of [undefined,null,{},'PRIVATE_PAYLOAD_SENTINEL']) {
+    assert.deepEqual(JSON.parse(JSON.stringify(f.context.safeToolErrors_(value))),[]);
+  }
+  const r=f.request();assert.equal(r.result.status,'COMPLETED');
+  assert.deepEqual(JSON.parse(JSON.stringify(r.result.tool_errors)),[]);assert.equal(f.level(),'LEVEL_0');
+});
 console.log(`${tests} total bridge checks including readback reconciliation passed`);
