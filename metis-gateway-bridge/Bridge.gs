@@ -265,6 +265,7 @@ function execute_(p) {
         cost_usd:result.limits.estimated_cost_usd, cost_known:result.limits.cost_known,
         limits:result.limits, handoff:result.handoff, audit:result.audit,
         degradation:result.degradation, blocks:result.blocks,
+        tool_errors:safeToolErrors_(result.tool_errors),
         reconciliation_stop_reason:result.reconciliation_stop_reason,
         terminal_completion:result.terminal_completion || [],
         model_completion:result.model_completion || [],
@@ -274,6 +275,7 @@ function execute_(p) {
             duration_ms:Number.isFinite(c.duration_ms) ? c.duration_ms : null};
         }),
         requires_review:result.limits.cost_known !== true,
+        bridge_version:80,
         engine_version:50,
         engine_release:13,
         resolved_context:result.resolved_context,
@@ -291,6 +293,49 @@ function execute_(p) {
     }
     return cached_(props, receipt);
   } finally { lock.releaseLock(); }
+}
+
+/** Bounded, closed-vocabulary diagnostics. Never persist model arguments or free text. */
+function safeToolErrors_(errors) {
+  if (!Array.isArray(errors)) return [];
+  var names = ['productive.inspect','productive.propose','notion.search','notion.fetch','notion.decisions',
+    'asana.search','asana.get','drive.search','drive.fetch','calendar.read','simulate.notion_write',
+    'simulate.asana_write','simulate.calendar_write','simulate.drive_write','simulate.gmail_send'];
+  var codes = ['CONFIG_ERROR','MISSING_CREDENTIAL','CONTEXT_AMBIGUOUS','AUTHORITY_CONFLICT',
+    'AUTHORITY_DENIED','AUTHORITY_WIDENED','TOOL_NOT_ALLOWED','PLAN_INVALID','LEDGER_UNAVAILABLE',
+    'LEDGER_CONSISTENCY','LEDGER_SUBSTANCE','HANDOFF_EXPIRED','HANDOFF_REPLAY','HANDOFF_INVALID',
+    'LIMIT_EXCEEDED','PROVIDER_ERROR','READ_FAILED','SCHEMA_ERROR','REAL_WRITE_ATTEMPT',
+    'LEVEL_VIOLATION','SOURCE_PARTITION_UNDECLARED','PARTITION_VIOLATION','PRICE_UNKNOWN',
+    'BUDGET_UNCONFIGURED','CURRENCY_CONFLICT','ERROR'];
+  var reasons = ['PRODUCTIVE_POLICY_INCOMPLETE','PRODUCTIVE_CONTEXT_INVALID','PROTECTED_IDS_INVALID',
+    'READ_CONTEXT_UNKNOWN','READ_PARTITION_SOURCE_INVALID','READ_PARTITION_CONTEXT_MISMATCH',
+    'PRODUCTIVE_DESTINATION_INVALID','PRODUCTIVE_ROOT_REUSED','PRODUCTIVE_WRITES_DISABLED',
+    'PRODUCTIVE_CONTEXT_OR_DESTINATION_DENIED','INVALID_OBJECT_ID','PROTECTED_OBJECT',
+    'CROSS_CONTEXT_OBJECT','OBJECT_OUTSIDE_DESTINATION','INVALID_ARGUMENTS','UNKNOWN_OR_MISSING_FIELDS',
+    'INVALID_TEXT','EMPTY_UPDATE','INVALID_COMPLETED','REPLACEMENT_NOT_UNIQUE','INVALID_DUE_DATE',
+    'CANON_REQUIRES_OPERATOR','PRODUCTIVE_TOOL_DENIED','INSPECTION_REQUIRED','OPERATION_NOT_ALLOWED',
+    'WRONG_TARGET_KIND','CONFLICTING_PROPOSAL','AUTHORITY_CHANGED','SNAPSHOT_EXPIRED',
+    'MIXED_OR_UNAUTHORIZED_PLAN','DUPLICATE_OR_CONFLICTING_TARGET','PROVIDER_NOT_ALLOWED',
+    'SHARED_DATABASE_NOT_A_ROUTINE_PAGE','ARCHIVED_ANCESTOR','ARCHIVED_OBJECT','REVISION_UNAVAILABLE',
+    'UNSUPPORTED_NOTION_BLOCK','FORMATTED_NOTION_BLOCK_REQUIRES_TARGETED_EDITOR',
+    'NOTION_PAGE_TOO_LARGE_FOR_ROUTINE_EDITOR','PROJECT_UNAVAILABLE','TASK_MEMBERSHIP_UNSUPPORTED',
+    'PROTECTED_RITUAL_TASK','TASK_MULTIHOMED','TASK_ANCESTRY_UNRESOLVED','TASK_OUTSIDE_PROJECT',
+    'DRIVE_PARENT_UNRESOLVED','DRIVE_NOT_EDITABLE','DESTINATION_NOT_FOLDER','DRIVE_CANNOT_CREATE_CHILD',
+    'ROUTINE_EDITOR_SUPPORTS_GOOGLE_DOCUMENTS','OBJECT_TOO_LARGE_FOR_ROUTINE_EDITOR',
+    'TOO_MANY_PARAGRAPHS','REPLACEMENT_COUNT_UNEXPECTED','EDIT_CONFLICT','PROVIDER_ID_MISSING',
+    'READBACK_MISMATCH','PROVIDER_HTTP_400','PROVIDER_HTTP_401','PROVIDER_HTTP_403','PROVIDER_HTTP_404',
+    'PROVIDER_HTTP_409','PROVIDER_HTTP_422','PROVIDER_HTTP_429','PROVIDER_HTTP_500',
+    'PROVIDER_HTTP_502','PROVIDER_HTTP_503','PROVIDER_HTTP_504'];
+  return errors.slice(0,32).map(function(e) {
+    e = e && typeof e === 'object' ? e : {};
+    var name = names.indexOf(e.name) >= 0 ? e.name : 'UNKNOWN_TOOL';
+    var code = codes.indexOf(e.code) >= 0 ? e.code : 'UNKNOWN_ERROR';
+    // Engine authorityDenied uses the exact reason as its message. Allow only
+    // the enumerated literal, never copy arbitrary provider/model text.
+    if ((name === 'productive.inspect' || name === 'productive.propose') &&
+        code === 'AUTHORITY_DENIED' && reasons.indexOf(e.error) >= 0) code = e.error;
+    return {name:name,code:code};
+  });
 }
 
 function isDurableYield_(result) {
@@ -439,7 +484,7 @@ function cached_(props, receipt) {
 
 /** Read-only capability probe: no credential values and no provider calls. */
 function inspectBridge() {
-  return {engine_version:50, engine_release:13, bridge_version:79, level:Engine.Config.runLevel(),
+  return {engine_version:50, engine_release:13, bridge_version:80, level:Engine.Config.runLevel(),
     productive_enabled:PropertiesService.getScriptProperties().getProperty('GATEWAY_PRODUCTIVE_ENABLED')==='true',
     providers_ready:Engine.Config.hasSecret('OPENAI_API_KEY') && Engine.Config.hasSecret('ANTHROPIC_API_KEY'),
     signing_ready:!!PropertiesService.getScriptProperties().getProperty('GATEWAY_BRIDGE_SECRET')};
