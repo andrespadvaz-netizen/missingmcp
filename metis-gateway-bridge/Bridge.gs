@@ -1,4 +1,4 @@
-/** Transport only. Separate project; Engine library pinned to motor 50 / release 13.
+/** Transport only. Separate project; Engine library pinned to motor 51 / release 14.
  * One monotonic receipt survives forever; only the latest result is cached.
  * Railway persists it before sending a higher sequence. Old sequences never run;
  * gaps are valid because a paused context may be skipped while another proceeds.
@@ -275,9 +275,9 @@ function execute_(p) {
             duration_ms:Number.isFinite(c.duration_ms) ? c.duration_ms : null};
         }),
         requires_review:result.limits.cost_known !== true,
-        bridge_version:80,
-        engine_version:50,
-        engine_release:13,
+        bridge_version:81,
+        engine_version:51,
+        engine_release:14,
         resolved_context:result.resolved_context,
         write_plan:result.write_plan || [],
         write_plan_verified:productive && result.status === 'COMPLETED' && !!result.action_plan && result.action_plan.valid === true
@@ -484,7 +484,7 @@ function cached_(props, receipt) {
 
 /** Read-only capability probe: no credential values and no provider calls. */
 function inspectBridge() {
-  return {engine_version:50, engine_release:13, bridge_version:80, level:Engine.Config.runLevel(),
+  return {engine_version:51, engine_release:14, bridge_version:81, level:Engine.Config.runLevel(),
     productive_enabled:PropertiesService.getScriptProperties().getProperty('GATEWAY_PRODUCTIVE_ENABLED')==='true',
     providers_ready:Engine.Config.hasSecret('OPENAI_API_KEY') && Engine.Config.hasSecret('ANTHROPIC_API_KEY'),
     signing_ready:!!PropertiesService.getScriptProperties().getProperty('GATEWAY_BRIDGE_SECRET')};
