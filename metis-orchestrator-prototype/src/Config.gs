@@ -78,7 +78,7 @@ var Config = (function () {
     OPENAI: {
       name: 'OPENAI',
       endpoint: 'https://api.openai.com/v1/responses',
-      model: 'gpt-5',
+      model: 'gpt-5.2-2025-12-11',
       secret_key: 'OPENAI_API_KEY'
     },
     ANTHROPIC: {

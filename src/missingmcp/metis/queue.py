@@ -285,6 +285,23 @@ class Queue:
         The bridge is monotonic by (id, seq), so a later DONE receipt for the
         same pair is stronger evidence than the gateway's local timeout.
         """
+        # Bridge v78's status-only DISPATCH_NOT_DELIVERED receipt predates
+        # the explicit requires_review field. Match its complete wire schema;
+        # never treat an absent flag as false for any other result.
+        legacy = (
+            set(result) == {"status", "error", "cost_usd", "cost_known",
+                            "engine_execution_id", "final_answer"}
+            and result.get("status") == "FAILED"
+            and result.get("error") == "DISPATCH_NOT_DELIVERED"
+            and result.get("cost_known") is True
+            and type(result.get("cost_usd")) in (int, float)
+            and result["cost_usd"] == 0
+            and result["engine_execution_id"] is None
+            and result["final_answer"] is None
+        )
+        raw_legacy = result if legacy else None
+        if legacy:
+            result = {**result, "requires_review": False}
         status = result.get("status")
         cost = result.get("cost_usd")
         if (status not in TERMINAL or result.get("cost_known") is not True
@@ -306,10 +323,24 @@ class Queue:
                     or original.get("error") not in uncertain_errors):
                 self.db.execute("COMMIT")
                 return False
+            # A v78 legacy no-delivery receipt only resolves the local
+            # uncertain bridge delivery failure; not engine/provider failures.
+            if legacy and not (
+                original.get("error") == "TRANSPORT_UNCERTAIN"
+                and original.get("failure_stage") == "BRIDGE_DELIVERY"
+                and original.get("requires_review") is True
+                and original.get("cost_known") is False
+                and original.get("engine_execution_id") is None
+            ):
+                self.db.execute("COMMIT")
+                return False
             reviewed = {**result, "transport_reconciliation": {
                 "execution_id": row["id"], "seq": row["seq"],
                 "basis": "SIGNED_TERMINAL_BRIDGE_RECEIPT"},
                 "original_failure": original}
+            if legacy:
+                reviewed["transport_reconciliation"]["compatibility"] = "V78_NO_DELIVERY"
+                reviewed["transport_reconciliation"]["raw_bridge_result"] = raw_legacy
             self.db.execute("UPDATE metis_executions SET status=?,result_enc=? WHERE id=?",
                             (status, encrypt(self.secret, json.dumps(reviewed, ensure_ascii=False)), row["id"]))
             self.db.execute("DELETE FROM metis_pause WHERE execution_id=?", (row["id"],))

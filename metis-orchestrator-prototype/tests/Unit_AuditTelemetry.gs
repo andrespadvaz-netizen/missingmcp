@@ -93,7 +93,10 @@ function registerUnitAuditTelemetry() {
       limits.MAX_TERMINAL_CONTINUATIONS = 2;
       if(limitReached) limits.MAX_MODEL_INTERVENTIONS = 3;
       Config._setLimits(limits);
-      Config._setPricing({OPENAI:{'gpt-5':{input_per_1k:0.001,output_per_1k:0.002}}});
+      // Synthetic recovery rate follows the configured provider model; no production tariff.
+      var fixturePrices = {OPENAI:{}};
+      fixturePrices.OPENAI[Config.PROVIDERS.OPENAI.model] = {input_per_1k:0.001,output_per_1k:0.002};
+      Config._setPricing(fixturePrices);
       var result = Orchestrator.run('Audita Metis: todo el caso original.', {
         current_model:'OPENAI',operator_context:'METIS',intent:'audit',providers:providers
       });
