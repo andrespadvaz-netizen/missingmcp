@@ -158,6 +158,8 @@ function execute_(p) {
   try {
     var receipt = JSON.parse(props.getProperty('receipt') || '{"seq":0}');
     var resuming = false;
+    var durableState = null;
+    var passStarted = Date.now();
     if (p.seq < receipt.seq) { return archived_(props,p) || {id:p.id, seq:p.seq, state:'GONE'}; }
     if (p.seq === receipt.seq) {
       if (p.id !== receipt.id || p.fingerprint !== receipt.fingerprint) {
@@ -167,10 +169,10 @@ function execute_(p) {
         if (['status','advance'].indexOf(p.action) < 0) {
           return {id:receipt.id, seq:receipt.seq, state:'RUNNING', checkpoint:receipt.next_call};
         }
-        var durable = loadDurable_(props, receipt);
-        p.request = durable.request;
-        p.origin_model = durable.origin_model;
-        p.context_project = durable.context_project;
+        durableState = loadDurable_(props, receipt);
+        p.request = durableState.request;
+        p.origin_model = durableState.origin_model;
+        p.context_project = durableState.context_project;
         receipt.state = 'RUNNING';
         receipt.started_at = Date.now();
         props.setProperty('receipt', JSON.stringify(receipt));
@@ -223,7 +225,8 @@ function execute_(p) {
       if (previous !== Engine.Config.LEVELS.LEVEL_0) { throw new Error('unexpected_level'); }
       var productive = props.getProperty('GATEWAY_PRODUCTIVE_ENABLED') === 'true';
       Engine.Config._setRunLevel(productive ? 'LEVEL_3' : Engine.Config.LEVELS.LEVEL_2);
-      var durableState = loadDurable_(props, receipt);
+      // The same lock still covers the receipt and its already-loaded checkpoint.
+      if (!durableState) durableState = loadDurable_(props, receipt);
       var uncertain=durableState.calls.filter(function(c){return c.state === 'STARTED';});
       if (uncertain.length) {
         var reservable=uncertain.every(function(c){return Number.isFinite(c.cost_bound_usd) && c.cost_bound_usd>=0;});
@@ -240,6 +243,8 @@ function execute_(p) {
         return cached_(props, receipt);
       }
       var replay = durableReplay_(props, receipt, durableState);
+      var priorCalls = durableState.calls.length;
+      var engineStarted = Date.now();
       var result = Engine.Orchestrator.run(p.request, {
         execution_id: p.id,
         // First client is Claude. Identity is server-declared, never client-selected.
@@ -252,6 +257,15 @@ function execute_(p) {
         },
         provider_replay: replay.hooks
       });
+      // Bounded timings only: no request, result, arguments, keys, or free text.
+      var engineEnded = Date.now();
+      var timings = Array.isArray(receipt.pass_timings) ? receipt.pass_timings : [];
+      if (timings.length < 32) timings.push({
+        ordinal:timings.length+1, replayed_calls:priorCalls,
+        total_ms:Math.max(0,engineEnded-passStarted),
+        engine_ms:Math.max(0,engineEnded-engineStarted)
+      });
+      receipt.pass_timings = timings;
       if (isDurableYield_(result)) {
         receipt.state = 'CHECKPOINT';
         receipt.next_call = durableState.calls.length + 1;
@@ -274,8 +288,11 @@ function execute_(p) {
           return {ordinal:index+1,provider:c.provider || null,method:c.method || null,
             duration_ms:Number.isFinite(c.duration_ms) ? c.duration_ms : null};
         }),
+        bridge_pass_timings:receipt.pass_timings || [],
+        bridge_accepted_at_ms:Number.isFinite(receipt.accepted_at) ? receipt.accepted_at : null,
+        bridge_engine_done_at_ms:Date.now(),
         requires_review:result.limits.cost_known !== true,
-        bridge_version:81,
+        bridge_version:82,
         engine_version:51,
         engine_release:14,
         resolved_context:result.resolved_context,
@@ -417,7 +434,11 @@ function storeDurable_(props, receipt, state) {
   var packed = Utilities.base64Encode(Utilities.gzip(Utilities.newBlob(JSON.stringify(state))).getBytes());
   if (packed.length > 360000) { throw new Error('DURABLE_STORAGE_CAPACITY'); }
   var chunks = Math.ceil(packed.length / 8000);
-  for (var i=0; i<chunks; i++) { props.setProperty('durable_'+i, packed.slice(i*8000,(i+1)*8000)); }
+  var batch = {};
+  for (var i=0; i<chunks; i++) { batch['durable_'+i] = packed.slice(i*8000,(i+1)*8000); }
+  // Non-destructive chunk batch. Do not combine the receipt commit with the
+  // chunk write, delete other keys or remove the durable STARTED/ACCOUNTED barrier.
+  props.setProperties(batch, false);
   for (var j=chunks; j<(receipt.durable_chunks || 0); j++) { props.deleteProperty('durable_'+j); }
   receipt.durable_chunks = chunks;
   props.setProperty('receipt', JSON.stringify(receipt));
@@ -484,7 +505,7 @@ function cached_(props, receipt) {
 
 /** Read-only capability probe: no credential values and no provider calls. */
 function inspectBridge() {
-  return {engine_version:51, engine_release:14, bridge_version:81, level:Engine.Config.runLevel(),
+  return {engine_version:51, engine_release:14, bridge_version:82, level:Engine.Config.runLevel(),
     productive_enabled:PropertiesService.getScriptProperties().getProperty('GATEWAY_PRODUCTIVE_ENABLED')==='true',
     providers_ready:Engine.Config.hasSecret('OPENAI_API_KEY') && Engine.Config.hasSecret('ANTHROPIC_API_KEY'),
     signing_ready:!!PropertiesService.getScriptProperties().getProperty('GATEWAY_BRIDGE_SECRET')};
@@ -512,3 +533,4 @@ function inspectBridgeReceipt() {
 function authorizeBridgeRuntime() {
   return {scriptapp_ready:Array.isArray(ScriptApp.getProjectTriggers())};
 }
+

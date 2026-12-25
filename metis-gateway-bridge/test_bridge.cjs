@@ -11,7 +11,7 @@ function fixture() {
   let limits = {MAX_RUN_BUDGET_USD:2,MAX_DAILY_BUDGET_USD:5,MAX_MONTHLY_BUDGET_USD:25};
   const blob = (x,contentType) => ({contentType,getBytes:()=>Buffer.isBuffer(x)?x:Buffer.from(x), getDataAsString:()=>Buffer.from(x).toString()});
   const props = {getProperty:k=>data[k]??null, setProperty:(k,v)=>{data[k]=v;},
-    getProperties:()=>({...data}), deleteProperty:k=>{delete data[k];}};
+    getProperties:()=>({...data}), setProperties:(batch,deleteOthers)=>{assert.equal(deleteOthers,false);Object.assign(data,batch);}, deleteProperty:k=>{delete data[k];}};
   const context = {
     PropertiesService:{getScriptProperties:()=>props},
     LockService:{getScriptLock:()=>({tryLock:()=>{if(locked)return false;locked=true;return true;},releaseLock:()=>{locked=false;}})},
@@ -174,6 +174,9 @@ test('Warm worker advances durable provider calls without trigger latency or dup
   assert.equal(done.state,'DONE');assert.equal(done.result.status,'COMPLETED');
   assert.equal(paid,3);assert.equal(accounted,3);
   assert.equal(done.result.provider_checkpoint_timings.length,3);
+  assert.equal(done.result.bridge_pass_timings.length,3);
+  assert.deepEqual(done.result.bridge_pass_timings.map(t=>t.replayed_calls),[0,1,2]);
+  assert.ok(done.result.bridge_pass_timings.every(t=>t.total_ms>=t.engine_ms && t.engine_ms>=0));
   assert.ok(done.result.provider_checkpoint_timings.every(x=>typeof x.duration_ms==='number'));
   assert.deepEqual(executionIds,[f.request().id,f.request().id,f.request().id]);
   assert.equal(f.request(1,'status').state,'DONE');assert.equal(paid,3);
@@ -340,7 +343,7 @@ test('Terminal diagnostic is closed, bounded, survives authenticated status repl
   f.context.Engine.Orchestrator.run=()=>{runs++;return {status:'REQUIRES_ANDRES',execution_id:'engine-91',
     final_answer:'No se ejecutó escritura.',limits:{cost_known:true,estimated_cost_usd:.1},tool_errors:errors};};
   const r=f.request();
-  assert.equal(r.state,'DONE');assert.equal(r.result.status,'REQUIRES_ANDRES');assert.equal(r.result.bridge_version,81);
+  assert.equal(r.state,'DONE');assert.equal(r.result.status,'REQUIRES_ANDRES');assert.equal(r.result.bridge_version,82);
   assert.equal(r.result.write_plan_verified,false);assert.equal(r.result.tool_errors.length,32);
   assert.deepEqual(JSON.parse(JSON.stringify(r.result.tool_errors.slice(0,6))),[
     {name:'productive.inspect',code:'PRODUCTIVE_CONTEXT_OR_DESTINATION_DENIED'},
@@ -365,3 +368,56 @@ test('Missing and malformed diagnostic lists are safe and do not affect complete
   assert.deepEqual(JSON.parse(JSON.stringify(r.result.tool_errors)),[]);assert.equal(f.level(),'LEVEL_0');
 });
 console.log(`${tests} total bridge checks including readback reconciliation passed`);
+
+
+test('Batched durable chunks preserve unrelated properties and the separate receipt commitment',()=>{
+  const f=fixture(), props=f.context.PropertiesService.getScriptProperties();
+  f.data.GATEWAY_PRODUCTIVE_ENABLED='true'; f.data.review_5_meta='history';
+  const receipt={seq:9,id:'11111111-1111-4111-8111-111111111111',state:'RUNNING',durable_chunks:0};
+  const state={request:crypto.randomBytes(32000).toString('hex'),calls:[]};
+  const originalSecret=f.data.GATEWAY_BRIDGE_SECRET;
+  let batches=0, commits=0; const batch=props.setProperties, set=props.setProperty;
+  props.setProperties=(values,drop)=>{batches++;assert.ok(Object.keys(values).length>1);assert.equal(drop,false);assert.equal(f.data.receipt,undefined);batch(values,drop);};
+  props.setProperty=(key,val)=>{if(key==='receipt'){commits++;assert.equal(batches,1);}set(key,val);};
+  f.context.storeDurable_(props,receipt,state);
+  assert.equal(batches,1);assert.equal(commits,1);assert.equal(f.context.loadDurable_(props,receipt).request,state.request);
+  assert.equal(f.data.GATEWAY_BRIDGE_SECRET,originalSecret);assert.equal(f.data.GATEWAY_PRODUCTIVE_ENABLED,'true');assert.equal(f.data.review_5_meta,'history');
+});
+test('Failed chunk batch cannot commit receipt or dispatch provider',()=>{
+  const f=fixture(), props=f.context.PropertiesService.getScriptProperties();
+  f.rawRequest();
+  const id=JSON.parse(f.data.receipt).id;
+  const base={name:'ANTHROPIC',complete:()=>{throw new Error('provider_called_after_failed_storage');}};
+  let called=0; base.complete=()=>{called++;throw Error('unexpected provider');};
+  f.context.Engine.AnthropicAdapter.create=()=>base;
+  f.context.Engine.Orchestrator.run=(req,opt)=>{opt.providers.ANTHROPIC.complete({prompt:req});throw Error('unexpected');};
+  props.setProperties=()=>{throw Error('synthetic_storage_failure');};
+  const done=f.rawRequest(1,'advance');
+  assert.equal(done.state,'DONE');assert.equal(done.result.status,'FAILED');assert.equal(done.result.requires_review,true);assert.equal(called,0);assert.equal(JSON.parse(f.data.receipt).id,id);
+  assert.equal(f.rawRequest(1,'status').state,'DONE');assert.equal(called,0);
+});
+test('Six-provider synthetic workload reduces durable property calls without fewer calls or receipts',()=>{
+  const f=fixture(),props=f.context.PropertiesService.getScriptProperties();
+  let n={get:0,put:0,batch:0,delete:0},paid=0,accounted=0,passes=0;
+  for(const [k,c] of [['getProperty','get'],['setProperty','put'],['setProperties','batch'],['deleteProperty','delete']]){
+    const old=props[k];props[k]=(...args)=>{n[c]++;return old(...args);};
+  }
+  const corpus=Array.from({length:6},(_,i)=>Array.from({length:180},(_,j)=>crypto.createHash('sha256').update(i+':'+j).digest('hex')).join(''));
+  const base={name:'OPENAI',complete:()=>({text:corpus[paid++],usage:{estimated_cost_usd:.01}}),normalizeResponse:b=>b};
+  f.context.Engine.OpenAIAdapter.create=()=>base;
+  f.context.Engine.Orchestrator.run=(r,o)=>{
+    passes++;
+    try{for(let i=0;i<6;i++){const val=o.providers.OPENAI.complete({});const replay=o.provider_replay.isReplay();if(!replay)accounted++;o.provider_replay.onAccounted(val,replay);}}
+    catch(e){if(e.message==='DURABLE_YIELD')return {status:'FAILED',blocks:[{code:'CONFIG',detail:e.message}],limits:{cost_known:true,estimated_cost_usd:0}};throw e;}
+    return {status:'COMPLETED',execution_id:o.execution_id,route:'CROSS_AUDIT',final_answer:'ok',limits:{cost_known:true,estimated_cost_usd:.06},blocks:[]};
+  };
+  f.rawRequest(1,'run',{origin_model:'OPENAI'});
+  let terminal;for(let i=0;i<10;i++){terminal=f.rawRequest(1,'advance');if(terminal.state==='DONE')break;}
+  assert.equal(terminal.result.status,'COMPLETED');assert.equal(paid,6);assert.equal(accounted,6);assert.equal(passes,6);
+  const total=n.get+n.put+n.batch+n.delete;
+  // Identical baseline workload on bridge v81: 146 calls. This is an I/O
+  // operation count in a fake service, NOT a production latency benchmark.
+  assert.ok(total<=90,JSON.stringify(n));
+  assert.equal(terminal.result.bridge_pass_timings.length,6);
+});
+console.log(`${tests} total bridge checks including Block 1 candidate`);
