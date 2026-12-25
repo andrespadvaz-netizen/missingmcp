@@ -106,7 +106,7 @@ test('Authenticated run; exact full answer, engine ID, route, cost, restored lev
   assert.equal(r.state,'DONE');assert.equal(r.result.engine_execution_id,'engine-1');
   assert.equal(r.result.final_answer,'Texto íntegro 漢🙂'.repeat(5000));
   assert.equal(r.result.route,'CROSS_AUDIT');assert.equal(r.result.cost_usd,.2);
-  assert.equal(r.result.engine_version,50);assert.equal(r.result.engine_release,13);
+  assert.equal(r.result.engine_version,51);assert.equal(r.result.engine_release,14);
   assert.equal(f.level(),'LEVEL_0');assert.equal(f.calls(),1);
 });
 test('Retry after response loss does not repeat paid run',()=>{
@@ -227,7 +227,7 @@ test('Fail closed on missing secret, invalid signature, stale request and finger
 });
 test('Pin remains immutable and async trigger scope is explicit',()=>{
   const manifest=JSON.parse(fs.readFileSync(__dirname+'/appsscript.json'));
-  assert.equal(manifest.dependencies.libraries[0].version,'50');
+  assert.equal(manifest.dependencies.libraries[0].version,'51');
   assert.equal(manifest.dependencies.libraries[0].developmentMode,false);
   assert.ok(manifest.oauthScopes.includes('https://www.googleapis.com/auth/script.scriptapp'));
   assert.doesNotMatch(fs.readFileSync(__dirname+'/Bridge.gs','utf8'),/Logger\.|console\.|api\.openai\.com|api\.anthropic\.com/);
@@ -340,7 +340,7 @@ test('Terminal diagnostic is closed, bounded, survives authenticated status repl
   f.context.Engine.Orchestrator.run=()=>{runs++;return {status:'REQUIRES_ANDRES',execution_id:'engine-91',
     final_answer:'No se ejecutó escritura.',limits:{cost_known:true,estimated_cost_usd:.1},tool_errors:errors};};
   const r=f.request();
-  assert.equal(r.state,'DONE');assert.equal(r.result.status,'REQUIRES_ANDRES');assert.equal(r.result.bridge_version,80);
+  assert.equal(r.state,'DONE');assert.equal(r.result.status,'REQUIRES_ANDRES');assert.equal(r.result.bridge_version,81);
   assert.equal(r.result.write_plan_verified,false);assert.equal(r.result.tool_errors.length,32);
   assert.deepEqual(JSON.parse(JSON.stringify(r.result.tool_errors.slice(0,6))),[
     {name:'productive.inspect',code:'PRODUCTIVE_CONTEXT_OR_DESTINATION_DENIED'},
