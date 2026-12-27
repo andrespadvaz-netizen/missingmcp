@@ -51,7 +51,7 @@ async def test_direct_audit_calls_opposite_provider_and_returns_terminal(monkeyp
 
     async def fake_post(url, body, headers):
         calls.append((url, body, headers))
-        return ({'id': 'msg-1', 'model': 'claude-sonnet-5',
+        return ({'id': 'msg-1', 'model': 'claude-sonnet-5', 'stop_reason': 'end_turn',
                  'content': [{'type': 'text', 'text': 'Auditoría completa'}],
                  'usage': {'input_tokens': 10, 'output_tokens': 5}}, 'req-1')
 
@@ -73,7 +73,7 @@ async def test_direct_audit_requires_andres_is_terminal(monkeypatch):
     direct = DirectAudit(cfg)
 
     async def fake_openai(request, context):
-        return 'REQUIRES_ANDRES: elige A o B', {'input_tokens': 2}, 'gpt-5', 'resp-1'
+        return 'REQUIRES_ANDRES: elige A o B', {'input_tokens': 2}, 'gpt-6.1-sol', 'resp-1'
 
     monkeypatch.setattr(direct, '_openai', fake_openai)
     result = await direct.run('ANTHROPIC', 'Decide', 'PERSONAL/HEALTH_OS')
@@ -90,7 +90,7 @@ async def test_direct_audit_openai_reserves_visible_output_and_reports_exhaustio
 
     async def exhausted(url, body, headers):
         calls.append(body)
-        return ({'id': 'resp-exhausted', 'model': 'gpt-5-2025-08-07',
+        return ({'id': 'resp-exhausted', 'model': 'gpt-6.1-sol',
                  'status': 'incomplete', 'incomplete_details': {'reason': 'max_output_tokens'},
                  'output': [{'type': 'reasoning'}],
                  'usage': {'input_tokens': 12000, 'output_tokens': 8192,
@@ -101,13 +101,111 @@ async def test_direct_audit_openai_reserves_visible_output_and_reports_exhaustio
     assert len(calls) == 1
     assert calls[0]['max_output_tokens'] == 8192
     assert calls[0]['reasoning'] == {'effort': 'low'}
+    assert calls[0]['model'] == 'gpt-6.1-sol'
+    assert calls[0]['prompt_cache_options'] == {'mode': 'explicit'}
     assert result['status'] == 'FAILED'
     assert result['error_code'] == 'OUTPUT_TOKEN_LIMIT'
     assert result['provider_request_id'] == 'resp-exhausted'
-    assert result['model'] == 'gpt-5-2025-08-07'
+    assert result['model'] == 'gpt-6.1-sol'
     assert result['cost_known'] is True
-    assert result['cost_usd'] == .09692
+    assert result['cost_usd'] == .10592
     assert result['writes_attempted'] == 0
+
+
+@pytest.mark.asyncio
+async def test_retired_or_unpriced_openai_override_fails_before_dispatch(monkeypatch):
+    for model in ('gpt-5', 'gpt-5-2025-08-07', 'unknown-model'):
+        cfg = load_config({'GATEWAY_SECRET': SECRET, 'METIS_OPENAI_API_KEY': 'test-key',
+                           'METIS_OPENAI_MODEL': model})
+        direct = DirectAudit(cfg)
+
+        async def no_dispatch(*args, **kwargs):
+            pytest.fail('unpriced model dispatched')
+
+        monkeypatch.setattr(direct, '_post', no_dispatch)
+        result = await direct.run('ANTHROPIC', 'Audita', 'METIS')
+        assert result['status'] == 'FAILED'
+        assert result['error_code'] == 'MODEL_PRICE_UNVERIFIED'
+
+
+@pytest.mark.asyncio
+async def test_openai_refusal_and_wrong_model_do_not_claim_priced_completion(monkeypatch):
+    direct = DirectAudit(load_config({'GATEWAY_SECRET': SECRET,
+                                      'METIS_OPENAI_API_KEY': 'test-key'}))
+
+    async def refusal(url, body, headers):
+        return ({'id': 'resp-refusal', 'status': 'completed', 'model': 'gpt-6.1-sol',
+                 'output': [{'type': 'message', 'content': [
+                     {'type': 'refusal', 'refusal': 'Cannot help'},
+                     {'type': 'output_text', 'text': 'Partial text'}]}],
+                 'usage': {'input_tokens': 100, 'output_tokens': 25}}, 'req-refusal')
+
+    monkeypatch.setattr(direct, '_post', refusal)
+    result = await direct.run('ANTHROPIC', 'Audita', 'METIS')
+    assert result['status'] == 'FAILED'
+    assert result['error_code'] == 'PROVIDER_REFUSAL'
+    assert 'final_answer' not in result
+
+    async def wrong_model(url, body, headers):
+        return ({'id': 'resp-other', 'status': 'completed', 'model': 'other-model',
+                 'output_text': 'Dictamen',
+                 'usage': {'input_tokens': 100, 'output_tokens': 25}}, 'req-other')
+
+    monkeypatch.setattr(direct, '_post', wrong_model)
+    result = await direct.run('ANTHROPIC', 'Audita', 'METIS')
+    assert result['status'] == 'COMPLETED'
+    assert result['cost_known'] is False
+    assert result['cost_usd'] is None
+
+
+@pytest.mark.asyncio
+async def test_openai_mock_http_error_preserves_request_contract(monkeypatch):
+    cfg = load_config({'GATEWAY_SECRET': SECRET, 'METIS_OPENAI_API_KEY': 'test-key'})
+    direct = DirectAudit(cfg)
+    seen = []
+    real_client = httpx.AsyncClient
+
+    def mock_response(request):
+        seen.append(json.loads(request.content))
+        assert request.url.path == '/v1/responses'
+        return httpx.Response(429, headers={'x-request-id': 'rate-limit-1'},
+                              json={'error': {'message': 'fixture only'}})
+
+    monkeypatch.setattr(httpx, 'AsyncClient', lambda **kwargs: real_client(
+        transport=httpx.MockTransport(mock_response), **kwargs))
+    result = await direct.run('ANTHROPIC', 'Audita', 'METIS')
+    assert len(seen) == 1
+    assert seen[0]['model'] == 'gpt-6.1-sol'
+    assert seen[0]['reasoning'] == {'effort': 'low'}
+    assert seen[0]['prompt_cache_options'] == {'mode': 'explicit'}
+    assert result['status'] == 'FAILED'
+    assert result['error_code'] == 'PROVIDER_HTTP_429'
+    assert result['retryable'] is True
+    assert result['provider_request_id'] == 'rate-limit-1'
+    assert 'fixture only' not in str(result)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('status', ['queued', 'in_progress', 'failed', None])
+async def test_openai_nonterminal_status_never_completes(monkeypatch, status):
+    direct = DirectAudit(load_config({'GATEWAY_SECRET': SECRET,
+                                      'METIS_OPENAI_API_KEY': 'test-key'}))
+
+    async def response(url, body, headers):
+        payload = {'id': 'resp-nonterminal', 'model': 'gpt-6.1-sol',
+                   'output_text': 'Text that must not be released',
+                   'usage': {'input_tokens': 100, 'output_tokens': 20}}
+        if status is not None:
+            payload['status'] = status
+        return payload, 'request-nonterminal'
+
+    monkeypatch.setattr(direct, '_post', response)
+    result = await direct.run('ANTHROPIC', 'Audita', 'METIS')
+    assert result['status'] == 'FAILED'
+    assert result['error_code'] == ('PROVIDER_FAILED' if status == 'failed'
+                                    else 'PROVIDER_NONTERMINAL')
+    assert result['provider_status'] == status
+    assert 'final_answer' not in result
 
 
 @pytest.mark.asyncio
@@ -120,7 +218,7 @@ async def test_direct_audit_openai_completed_text_is_terminal(monkeypatch):
         assert url.endswith('/v1/responses')
         assert body['max_output_tokens'] == 8192
         assert body['reasoning'] == {'effort': 'low'}
-        return ({'id': 'resp-complete', 'status': 'completed', 'model': 'gpt-5-2025-08-07',
+        return ({'id': 'resp-complete', 'status': 'completed', 'model': 'gpt-6.1-sol',
                  'output': [{'type': 'message', 'content': [
                      {'type': 'output_text', 'text': 'Dictamen completo'}]}],
                  'usage': {'input_tokens': 100, 'output_tokens': 25}}, 'request-3')
@@ -129,7 +227,7 @@ async def test_direct_audit_openai_completed_text_is_terminal(monkeypatch):
     result = await direct.run('ANTHROPIC', 'Audita', 'METIS')
     assert result['status'] == 'COMPLETED'
     assert result['final_answer'] == 'Dictamen completo'
-    assert result['model'] == 'gpt-5-2025-08-07'
+    assert result['model'] == 'gpt-6.1-sol'
     assert result['writes_attempted'] == 0
 
 
@@ -589,3 +687,126 @@ async def test_operator_reviewed_receipt_unpauses_only_exact_execution(queue):
     assert answer['accounting_reconciliation']['basis'] == 'CONSERVATIVE_RUN_BUDGET_RESERVE'
     assert answer['error'] == 'PROVIDER_ERROR'
     assert answer['gateway_paused'] is False
+
+
+# Regression for the exact legacy v78 status-only receipt, not a general
+# default for absent review flags. The original local failure and raw bridge
+# result are preserved; no new run, provider call or write is dispatched.
+LEGACY_V78 = {'status':'FAILED','error':'DISPATCH_NOT_DELIVERED',
+              'cost_usd':0,'cost_known':True,'engine_execution_id':None,
+              'final_answer':None}
+LOCAL_UNCERTAIN = {'status':'FAILED','error':'TRANSPORT_UNCERTAIN',
+                   'cost_known':False,'cost_usd':None,'requires_review':True,
+                   'failure_stage':'BRIDGE_DELIVERY','engine_execution_id':None,
+                   'final_answer':None}
+
+
+@pytest.mark.asyncio
+async def test_legacy_v78_no_delivery_reconciles_once_without_reexecution(queue):
+    first = queue.create('operator', REQUEST)
+    row = queue.next(); queue.claim(row)
+    queue.finish(row, LOCAL_UNCERTAIN)
+    calls = []
+    class LegacyBridge:
+        async def call(self, action, execution, request=None):
+            calls.append((action, execution['id'], request))
+            return {'state':'DONE','result':LEGACY_V78.copy()}
+    await Worker(queue, LegacyBridge()).step()
+    answer = queue.get('operator', first['execution_id'])
+    assert calls == [('status', first['execution_id'], None)]
+    assert answer['status'] == 'FAILED'
+    assert answer['error'] == 'DISPATCH_NOT_DELIVERED'
+    assert answer['cost_known'] is True and answer['cost_usd'] == 0
+    assert answer['requires_review'] is False and not answer['context_paused']
+    assert answer['original_failure'] == LOCAL_UNCERTAIN
+    review = answer['transport_reconciliation']
+    assert review['execution_id'] == first['execution_id'] and review['seq'] == row['seq']
+    assert review['compatibility'] == 'V78_NO_DELIVERY'
+    assert review['raw_bridge_result'] == LEGACY_V78
+    assert queue.paused_execution() is None
+    assert not queue.reconcile_terminal(row, LEGACY_V78)
+    assert queue.create('operator', REQUEST)['execution_id'] == first['execution_id']
+    assert queue.next() is None
+
+
+@pytest.mark.parametrize('changes', [
+    {'requires_review':True}, {'requires_review':None},
+    {'error':'PROVIDER_ERROR'}, {'status':'COMPLETED'},
+    {'cost_known':False}, {'cost_known':1}, {'cost_usd':False},
+    {'cost_usd':None}, {'cost_usd':0.001}, {'cost_usd':float('nan')},
+    {'engine_execution_id':'engine-1'}, {'final_answer':'unexpected'},
+    {'write_plan':[]}, {'write_receipts':[]}, {'unexpected':True},
+])
+def test_legacy_v78_near_matches_remain_paused(queue, changes):
+    first = queue.create('operator', REQUEST)
+    row=queue.next(); queue.claim(row); queue.finish(row, LOCAL_UNCERTAIN)
+    assert not queue.reconcile_terminal(row, {**LEGACY_V78, **changes})
+    answer = queue.get('operator', first['execution_id'])
+    assert answer['context_paused'] and answer['cost_known'] is False
+    assert answer['error'] == 'TRANSPORT_UNCERTAIN'
+
+
+@pytest.mark.parametrize('changes', [
+    {'error':'ENGINE_INTERRUPTED'}, {'error':'DURABLE_PROVIDER_UNCERTAIN'},
+    {'failure_stage':'ENGINE_BACKGROUND_WORKER'},
+    {'engine_execution_id':'engine-1'}, {'cost_known':True},
+])
+def test_legacy_v78_cannot_reconcile_other_local_failures(queue, changes):
+    first=queue.create('operator', REQUEST)
+    row=queue.next(); queue.claim(row); queue.finish(row, {**LOCAL_UNCERTAIN, **changes})
+    assert not queue.reconcile_terminal(row, LEGACY_V78)
+    assert queue.get('operator', first['execution_id'])['context_paused']
+
+
+@pytest.mark.parametrize('field', ['engine_execution_id','final_answer','cost_usd','cost_known'])
+def test_legacy_v78_missing_required_field_remains_paused(queue, field):
+    first=queue.create('operator', REQUEST)
+    row=queue.next(); queue.claim(row); queue.finish(row, LOCAL_UNCERTAIN)
+    malformed={k:v for k,v in LEGACY_V78.items() if k != field}
+    assert not queue.reconcile_terminal(row, malformed)
+    assert queue.get('operator', first['execution_id'])['context_paused']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('mismatch', ['id','seq'])
+async def test_legacy_v78_worker_rejects_uncorrelated_bridge_reply(queue, monkeypatch, mismatch):
+    from missingmcp.metis.transport import Bridge
+    first=queue.create('operator', REQUEST)
+    row=queue.next(); queue.claim(row); queue.finish(row, LOCAL_UNCERTAIN)
+    real_client=httpx.AsyncClient
+    calls=[]
+    def response(request):
+        envelope=json.loads(request.content)
+        payload=json.loads(envelope['payload'])
+        calls.append(payload['action'])
+        assert payload['action']=='status'
+        reply={'id':row['id'],'seq':row['seq'],'state':'DONE','result':LEGACY_V78}
+        reply[mismatch]='wrong-id' if mismatch=='id' else row['seq']+1
+        return httpx.Response(200,json=reply)
+    monkeypatch.setattr(httpx,'AsyncClient',lambda **kw:real_client(transport=httpx.MockTransport(response),**kw))
+    await Worker(queue, Bridge('https://bridge.test/', 'test-signing-secret')).step()
+    assert calls == ['status']
+    assert queue.get('operator', first['execution_id'])['context_paused']
+
+
+def test_execution_89_reviewed_reserve_is_exact_and_evidence_hashed():
+    import hashlib
+    from pathlib import Path
+    from missingmcp.metis.transport import _INTERRUPTED_RECEIPTS
+    path = Path(__file__).resolve().parents[1] / "docs/metis-execution-89-accounting-evidence.json"
+    raw = path.read_bytes()
+    evidence = json.loads(raw)
+    receipt_id = "4d97e844-16ce-40e6-b5ce-00085f79467c"
+    assert (evidence["execution_id"], evidence["seq"]) == (receipt_id, 89)
+    assert evidence["operator_authorized"] is True
+    assert evidence["provider_request_id"] is None
+    assert evidence["cost_status"] == "UNKNOWN"
+    assert evidence["terminal"] == "FAILED"
+    receipt = _INTERRUPTED_RECEIPTS[(receipt_id, 89)]
+    assert receipt["evidence_sha256"] == hashlib.sha256(raw).hexdigest()
+    assert receipt["cost_usd"] == evidence["authorized_run_ceiling_usd"] == 2.0
+    assert receipt["basis"] == "CONSERVATIVE_RUN_BUDGET_RESERVE"
+    assert receipt["error"] == "PROVIDER_ERROR"
+    assert (receipt_id, 88) not in _INTERRUPTED_RECEIPTS
+    assert (receipt_id, 90) not in _INTERRUPTED_RECEIPTS
+    assert ("another-execution", 89) not in _INTERRUPTED_RECEIPTS

@@ -155,4 +155,96 @@ test('Repeated inspections cannot finish as a completed write',()=>{
   assert.notEqual(result.status,'COMPLETED');assert.equal(result.write_plan.length,0);
   assert(backend.calls.every(x=>x.method==='get'));
 });
+
+
+test('Durable replay re-inspects same object and accepts cached producer snapshot token',()=>{
+  const b=asana();
+  const fixed='durable-execution-92';
+  const first={...session(),execution_id:fixed};
+  const snap=P.invoke(first,'productive.inspect',{destination:'tasks',object_id:'task'});
+  const resumed={...session(),execution_id:fixed};
+  const fresh=P.invoke(resumed,'productive.inspect',{destination:'tasks',object_id:'task'});
+  P.invoke(resumed,'productive.propose',{snapshot_id:snap.snapshot_id,operation:'update',payload:{text:'Synthetic marker'}});
+  assert.equal(fresh.snapshot_id,snap.snapshot_id,'same read, same execution, same token across durable pass');
+  assert.equal(resumed.proposed_actions.length,1);
+  assert(b.calls.every(x=>x.method==='get'));
+});
+test('Replayed snapshot still fails closed on changed revision, content, authority, execution, or missing actual inspection',()=>{
+  const b=asana();
+  const fresh=(id='durable-test')=>({...session(),execution_id:id});
+  const inspect=s=>P.invoke(s,'productive.inspect',{destination:'tasks',object_id:'task'});
+  const first=fresh(), snap=inspect(first);
+  const propose=s=>P.invoke(s,'productive.propose',{snapshot_id:snap.snapshot_id,operation:'update',payload:{text:'Marker'}});
+  assert.throws(()=>propose(fresh()),/INSPECTION_REQUIRED/); // token alone grants no authority
+  let resumed=fresh('different-execution');assert.notEqual(inspect(resumed).snapshot_id,snap.snapshot_id);assert.throws(()=>propose(resumed),/INSPECTION_REQUIRED/);
+  b.task.modified_at='rev2';resumed=fresh();assert.notEqual(inspect(resumed).snapshot_id,snap.snapshot_id);assert.throws(()=>propose(resumed),/INSPECTION_REQUIRED/);
+  b.task.modified_at='rev1';b.task.notes='Changed without revision';resumed=fresh();assert.notEqual(inspect(resumed).snapshot_id,snap.snapshot_id);assert.throws(()=>propose(resumed),/INSPECTION_REQUIRED/);
+  b.task.notes='Body';P._useConfig({...policy,revision:'new-policy'});resumed=fresh();assert.notEqual(inspect(resumed).snapshot_id,snap.snapshot_id);assert.throws(()=>propose(resumed),/INSPECTION_REQUIRED/);
+  P._useConfig(policy);
+  resumed=fresh();const same=inspect(resumed);assert.equal(same.snapshot_id,snap.snapshot_id);assert.notEqual(inspect(resumed).snapshot_id,snap.snapshot_id);propose(resumed);
+  assert.equal(resumed.proposed_actions.length,1);assert(b.calls.every(x=>x.method==='get'));
+});
+test('Orchestrator reconstruction with cached producer tool response releases only verified plan; no mutation',()=>{
+  c.Fixtures.resetAll();Config._setRunLevel('LEVEL_3');const b=asana();
+  const fixed='durable-fixed-run';let recordedProposal;
+  const run=()=>{
+    const producer=c.Fixtures.scriptedProvider('OPENAI',[]);let turn=0;
+    producer.completeWithTools=(req)=>{
+      turn++;
+      if(turn===1)return producer.normalizeResponse({tool_requests:[{name:'productive.inspect',arguments:{destination:'tasks',object_id:'task'}}]});
+      if(turn===2){
+        const current=req.prompt.match(/"snapshot_id":"([^"]+)"/)[1];
+        if(!recordedProposal)recordedProposal={name:'productive.propose',arguments:{snapshot_id:current,operation:'update',payload:{text:'Marker'}}};
+        return producer.normalizeResponse({tool_requests:[clone(recordedProposal)]});
+      }
+      return producer.normalizeResponse({text:'Plan propuesto.'});
+    };
+    return c.Orchestrator.run('Contexto: TEST\nActualiza una tarea de prueba.',{execution_id:fixed,current_model:'OPENAI',providers:{OPENAI:producer},mandate:{source:'LIVE_OPERATOR',requests_execution:true}});
+  };
+  const first=run();assert.equal(first.status,'COMPLETED',JSON.stringify(first));assert.equal(first.write_plan.length,1);
+  const resumed=run();assert.equal(resumed.status,'COMPLETED',JSON.stringify(resumed));assert.equal(resumed.write_plan.length,1);
+  assert.equal(resumed.write_plan[0].action.object_id,'task');assert(b.calls.every(x=>x.method==='get'));
+  b.task.modified_at='new-rev';
+  const drift=run();assert.equal(drift.status,'REQUIRES_ANDRES');assert.equal(drift.write_plan.length,0);assert(drift.tool_errors.some(x=>x.error==='INSPECTION_REQUIRED'));
+  assert(b.calls.every(x=>x.method==='get'));
+});
+
+test('Actual bridge replay wrapper checkpoints the real motor and preserves one productive plan with no side effects',()=>{
+  c.Fixtures.resetAll();Config._setRunLevel('LEVEL_3');const b=asana();
+  // Load actual production replay implementation, replace persistence with
+  // in-memory no-op (the exact authenticated cache is tested by bridge suite).
+  vm.runInContext(fs.readFileSync(path.join(__dirname,'../../metis-gateway-bridge/Bridge.gs'),'utf8'),c);
+  const priorSave=c.storeDurable_;c.storeDurable_=()=>{};
+  try {
+    const state={calls:[]};const base=c.Fixtures.scriptedProvider('OPENAI',[]);
+    let paidCalls=0;
+    base.completeWithTools=req=>{
+      paidCalls++;
+      if(paidCalls===1)return base.normalizeResponse({tool_requests:[{name:'productive.inspect',arguments:{destination:'tasks',object_id:'task'}}]});
+      if(paidCalls===2){
+        const id=req.prompt.match(/"snapshot_id":"([^"]+)"/)[1];
+        return base.normalizeResponse({tool_requests:[{name:'productive.propose',arguments:{snapshot_id:id,operation:'update',payload:{text:'Marker'}}}]});
+      }
+      return base.normalizeResponse({text:'Plan propuesto.'});
+    };
+    let result,checkpoints=0;
+    for(let pass=0;pass<8;pass++){
+      const replay=c.durableReplay_({}, {}, state);
+      result=c.Orchestrator.run('Contexto: TEST\nActualiza una tarea de prueba.',{
+        execution_id:'durable-real-bridge-test',current_model:'OPENAI',
+        providers:{OPENAI:replay.wrap(base)},provider_replay:replay.hooks,
+        mandate:{source:'LIVE_OPERATOR',requests_execution:true}});
+      if(!c.isDurableYield_(result))break;
+      checkpoints++;c.Fixtures.newProcess();c.Fixtures.advance(500);
+    }
+    assert(checkpoints>=2);
+    assert.equal(result.status,'COMPLETED',JSON.stringify(result));
+    assert.equal(result.write_plan.length,1);
+    assert.equal(result.write_plan[0].action.object_id,'task');
+    assert.equal(paidCalls,state.calls.length);
+    assert(state.calls.every(x=>x.state==='ACCOUNTED'));
+    assert.equal(result.limits.estimated_cost_usd,paidCalls*.001);
+    assert(b.calls.every(x=>x.method==='get'));
+  }finally{c.storeDurable_=priorSave;}
+});
 console.log(`${tests} productive policy/adapter/engine tests passed; no network used.`);

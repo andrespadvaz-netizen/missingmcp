@@ -150,8 +150,17 @@ var ProductivePolicy = (function () {
       snap.context = session.scope.resolved;
       snap.policy_revision = config().revision;
       snap.policy_hash = Schemas.payloadHash(config());
-      snap.inspected_at = Schemas.nowIso();
-      var id = Schemas.uuid();
+      // Durable provider replay re-runs the read before replaying a paid
+      // model response. Bind the opaque token to the same execution, ordinal,
+      // and complete inspected evidence (including revision and authority).
+      // A changed read or policy MUST yield a different token and fail closed.
+      // The bridge always supplies execution_id; UUID fallback is only for
+      // direct/non-durable sessions with no execution identity.
+      var id = session.execution_id ? 'snap_' + Schemas.payloadHash({
+        execution_id:session.execution_id, ordinal:Object.keys(session.productive_snapshots).length + 1,
+        evidence:JSON.parse(JSON.stringify(snap))
+      }) : Schemas.uuid();
+      snap.inspected_at = Schemas.nowIso(); // actual fresh read; expiry guard unchanged
       session.productive_snapshots[id] = snap;
       var result = { snapshot_id:id, destination:args.destination, object_id:snap.object_id, kind:snap.kind,
         title:snap.title, text:snap.text, children:snap.children || [], current:snap.current || null,

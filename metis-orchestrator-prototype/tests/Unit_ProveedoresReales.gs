@@ -59,12 +59,26 @@ function registerUnitProveedoresReales() {
   }
 
   var PRECIOS = {
-    OPENAI: { 'gpt-5': { input_per_1k: 0.00125, output_per_1k: 0.01 } },
+    OPENAI: { 'gpt-5': { input_per_1k: 0.00125, output_per_1k: 0.01 },
+      'gpt-5.2-2025-12-11': { input_per_1k: 0.00175, output_per_1k: 0.014 } },
     ANTHROPIC: {
       'claude-opus-5': { input_per_1k: 0.005, output_per_1k: 0.025 },
       'claude-sonnet-5': { input_per_1k: 0.002, output_per_1k: 0.010 }
     }
   };
+
+  TestRunner.unit('Compatibilidad OpenAI 2026-12-24', 'snapshot fijado, tarifa externa y alias sin inferencia', function(t) {
+    t.equals(OpenAIAdapter.create().buildRequest({system:'s',prompt:'p'},null).model,
+      'gpt-5.2-2025-12-11','snapshot fijado');
+    Config._setPricing({});
+    try {
+      t.equals(Config.priceFor('OPENAI','gpt-5.2-2025-12-11'),null,'sin tarifa implícita en el código');
+      Config._setPricing(PRECIOS);
+      t.equals(OpenAIAdapter.estimateCost({input_tokens:1000,output_tokens:1000},'gpt-5.2-2025-12-11'),0.01575,'costo estándar exacto');
+      t.equals(OpenAIAdapter.estimateCost({input_tokens:1000,output_tokens:1000},'gpt-5.2'),null,'sin inferir tarifa por alias');
+      t.deepEquals(Config.priceFor('OPENAI','gpt-5'),PRECIOS.OPENAI['gpt-5'],'conserva tarifa histórica');
+    } finally { Config._setPricing(null); }
+  });
 
   TestRunner.unit('Capacidad autorizada', 'ambos proveedores usan 4096 por defecto y respetan una petición explícita', function(t) {
     var request={system:'s',prompt:'p'};
@@ -659,7 +673,7 @@ function registerUnitProveedoresReales() {
       name: nombre,
       complete: function () {
         llamadas.n++;
-        throw Errors.providerError(nombre, null, 'timeout tras el despacho (fixture)');
+        throw Errors.providerError(nombre, 404, 'respuesta no exitosa (fixture)');
       },
       completeWithTools: function (r) { return this.complete(r); },
       normalizeResponse: function (raw) { return raw; },
@@ -721,6 +735,7 @@ function registerUnitProveedoresReales() {
           'identifica el proveedor activo en el momento del fallo');
         t.equals(resultado.degradation.stage, 'PROVIDER_DISPATCH',
           'la etapa registrada es el despacho, no una etapa anterior heredada');
+        t.equals(resultado.degradation.http_status, 404, 'conserva únicamente el HTTP status numérico');
         t.equals(resultado.degradation.cost_status, 'UNKNOWN',
           'el costo queda marcado desconocido: el fallo fue posterior al intento de red');
         t.equals(resultado.degradation.next_action.applicable, false,

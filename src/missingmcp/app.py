@@ -8,16 +8,19 @@ import re
 import urllib.parse
 from pathlib import Path
 from starlette.applications import Starlette
-from starlette.responses import HTMLResponse, JSONResponse, PlainTextResponse, Response
+from starlette.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
 from starlette.routing import Route
 from starlette.middleware.base import BaseHTTPMiddleware
 from . import backup, report, store, oauth, pages, proxy, security, telemetry
 from .config import load_config, Config
-from .workers import WorkerManager
+from .workers import WorkerManager, purge_garmin_token_files
 from .adapters import build_adapters, RETIRED_ADAPTERS
 from .adapters.base import is_remote, is_local, is_upstream_oauth
 from .log import log
 from .metis.transport import LensContextBridgeError
+from .metis.asana_dispatch_oauth import AsanaDispatchOAuth, DispatchAuthError
+from .metis.asana_agents import AsanaAgents, AsanaError
+from .metis.asana_dot_events import DotEvents, DotEventError
 from .health_os.persistence import HealthOSRepository
 from datetime import datetime, timezone
 
@@ -37,7 +40,7 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
         return resp
 
 
-def _run_data_cleanup(conn, orphan_ttl: int, retired_adapters) -> None:
+def _run_data_cleanup(conn, orphan_ttl: int, retired_adapters, data_dir: str | None = None) -> None:
     """One pass of data-hygiene cleanup, driven from the lifespan loop: fully
     purge any retired adapter's rows, then sweep abandoned OAuth clients (0 tokens,
     older than orphan_ttl). Purge runs first so a retired adapter's clients are
@@ -47,6 +50,11 @@ def _run_data_cleanup(conn, orphan_ttl: int, retired_adapters) -> None:
         counts = store.purge_adapter(conn, name)
         if any(counts.values()):
             log("cleanup-dead-adapter", adapter=name, **counts)
+    # Garmin's worker also left plaintext token files on the volume.
+    if data_dir and "garmin" in retired_adapters:
+        files = purge_garmin_token_files(data_dir)
+        if files:
+            log("cleanup-dead-adapter-files", adapter="garmin", files=files)
     n = store.cleanup_orphan_clients(conn, orphan_ttl)
     if n:
         log("cleanup-orphan-clients", count=n)
@@ -56,6 +64,11 @@ def build_app(config: Config) -> Starlette:
     conn = store.init_db(config.db_path)
     telemetry.init(config)   # no-op without POSTHOG_API_KEY
     adapters = build_adapters(config)
+    if "metis-asana" in adapters:
+        store.provision_static_client(
+            conn, config.asana_mcp_client_id,
+            store.hash_token(config.asana_mcp_client_secret),
+            "https://app.asana.com/-/integrations/oauth/callback", "metis-asana")
     # One WorkerManager per worker-based adapter; remote and local adapters need none.
     # NOTE: managers share one port range, one DATA_DIR/users/<key> namespace and
     # one workers.json snapshot — safe while garmin is the only worker-based
@@ -70,6 +83,151 @@ def build_app(config: Config) -> Starlette:
     bk = backup.Backup(config)
     dr = report.DailyReport(config)
     health_os = HealthOSRepository(conn, config.gateway_secret, config.health_os_timezone) if config.health_os_ingest_key else None
+    asana_dispatch = (AsanaDispatchOAuth(config)
+                      if config.asana_dispatch_client_id else None)
+    # Explicitly disabled until an operator supplies the Metis-only policy.
+    dot_policy_raw = os.environ.get("ASANA_METIS_DOT_POLICY_JSON", "")
+    agent_profiles_raw = os.environ.get("ASANA_AGENT_PROFILES_JSON", "")
+    dot_events_enabled = bool(dot_policy_raw and agent_profiles_raw)
+
+    async def asana_dot_event(request):
+        if not dot_events_enabled or not asana_dispatch or not config.metis_operator_key:
+            return JSONResponse({"status": "UNAVAILABLE"}, status_code=404)
+        supplied = request.headers.get("authorization", "")
+        if not hmac.compare_digest(supplied, "Bearer " + config.metis_operator_key):
+            return JSONResponse({"status": "UNAUTHORIZED"}, status_code=401)
+        raw = await security.read_body_limited(request, max_bytes=12_000)
+        if raw is None:
+            return JSONResponse({"status": "INVALID"}, status_code=413)
+        dot_events = None
+        client = None
+        try:
+            dot_events = DotEvents(config.db_path)
+            body = json.loads(raw)
+            from .metis.asana_dot_policy import load_dot_policy, select_scope
+            _, _, scopes, profiles = load_dot_policy(
+                dot_policy_raw, agent_profiles_raw,
+                os.environ.get("ASANA_AGENT_PROJECTS_JSON", ""))
+            if not isinstance(body, dict):
+                raise ValueError("invalid_event")
+            event_type = body.get("type")
+            if event_type == "task.create":
+                brief = body.get("brief")
+                project_gid = brief.get("project_gid") if isinstance(brief, dict) else None
+            elif event_type == "task.source_reconcile":
+                project_gid = dot_events.source_project(
+                    idempotency_key=body.get("idempotency_key"))
+            else:
+                project_gid = dot_events.source_project(task_gid=body.get("task_gid"))
+            if project_gid is None and len(scopes) == 1:
+                # Legacy ledger entries predate the project_gid column.
+                project_gid = next(iter(scopes))
+            policy = select_scope(scopes, project_gid)
+            project = policy["project_gid"]
+            client = AsanaAgents(
+                await asana_dispatch.access_token(), policy["workspace_gid"],
+                {project: policy["context"]},
+                allowed_agent_gids={project: policy["agent_gids"]}
+                if policy["agent_gids"] else {},
+                expected_project_owner_gids=({project: policy["project_owner_gid"]}
+                                             if policy.get("project_owner_gid") else {}),
+                expected_project_privacies={project: policy.get("privacy_setting", "private")},
+                ledger_path=config.db_path, handoff_ledger_path=config.db_path)
+            if body.get("type") == "task.create":
+                task = await dot_events.create_source(client, body, policy)
+                decision = await dot_events.created(
+                    client, {"type": "task.created", "task_gid": str(task["gid"]),
+                             "brief": body.get("brief")}, policy, profiles, dispatch=True)
+                result = {"source_task_gid": str(task["gid"]), "evaluation": decision}
+            elif body.get("type") == "task.source_reconcile":
+                task = await dot_events.reconcile_source(
+                    client, body["idempotency_key"], policy)
+                result = {"source_task_gid": str(task["gid"]), "state": "CREATED"}
+            elif body.get("type") == "task.created":
+                result = await dot_events.created(client, body, policy, profiles,
+                                                  dispatch=True)
+            elif body.get("type") == "task.review":
+                result = await dot_events.review(
+                    client, body["task_gid"], body["story_gid"],
+                    policy["owner_gid"])
+            elif body.get("type") == "task.proposal":
+                result = await dot_events.propose(
+                    client, body["task_gid"], body.get("story_gid"),
+                    subtask_gid=body.get("subtask_gid"),
+                    owner_gid=policy["owner_gid"])
+            elif body.get("type") == "task.reconcile":
+                result = await dot_events.reconcile(
+                    client, body["task_gid"], project, policy["context"])
+            else:
+                return JSONResponse({"status": "INVALID"}, status_code=400)
+            return JSONResponse(result, headers={"Cache-Control": "no-store"})
+        except (ValueError, KeyError, TypeError, AsanaError, DotEventError,
+                DispatchAuthError, json.JSONDecodeError) as exc:
+            # Codes only; no event body, token, source text or upstream response.
+            return JSONResponse({"status": "BLOCKED", "reason": str(exc)[:80]},
+                                status_code=409)
+        finally:
+            if client is not None:
+                if client.ledger is not None:
+                    client.ledger.close()
+                if client.handoffs is not None:
+                    client.handoffs.close()
+            if dot_events is not None:
+                dot_events.db.close()
+
+    async def asana_dispatch_setup(request):
+        if asana_dispatch is None:
+            return PlainTextResponse("Not found", status_code=404)
+        return HTMLResponse(
+            '<!doctype html><html lang="es"><meta charset="utf-8">'
+            '<title>Conectar despacho Asana</title><body>'
+            '<h1>Conectar despacho Asana</h1>'
+            '<form method="post" action="/asana-dispatch/oauth/start">'
+            '<label>Clave de configuración <input type="password" name="setup_key" required></label>'
+            '<button type="submit">Conectar con Asana</button></form></body></html>',
+            headers={"Cache-Control": "no-store"})
+
+    async def asana_dispatch_start(request):
+        if asana_dispatch is None:
+            return PlainTextResponse("Not found", status_code=404)
+        ip = request.client.host if request.client else "unknown"
+        if not rate.check(f"asana-dispatch-start:{ip}", 5, 3600):
+            return PlainTextResponse("Too many attempts", status_code=429)
+        raw = await security.read_body_limited(request, max_bytes=2048)
+        if raw is None:
+            return PlainTextResponse("Too large", status_code=413)
+        form = urllib.parse.parse_qs(raw.decode("utf-8", "replace"))
+        try:
+            url = asana_dispatch.begin(form.get("setup_key", [""])[0])
+        except DispatchAuthError:
+            return PlainTextResponse("Unauthorized", status_code=403)
+        response = RedirectResponse(url, status_code=303,
+                                    headers={"Cache-Control": "no-store"})
+        state = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)["state"][0]
+        response.set_cookie("asana_dispatch_state", store.hash_token(state),
+                            max_age=600, httponly=True, secure=True, samesite="lax")
+        return response
+
+    async def asana_dispatch_callback(request):
+        if asana_dispatch is None:
+            return PlainTextResponse("Not found", status_code=404)
+        if request.query_params.get("error"):
+            return PlainTextResponse("Asana authorization was declined", status_code=400)
+        state = request.query_params.get("state", "")
+        cookie = request.cookies.get("asana_dispatch_state", "")
+        if (not cookie or not hmac.compare_digest(cookie, store.hash_token(state))):
+            return PlainTextResponse("Asana authorization failed", status_code=400,
+                                     headers={"Cache-Control": "no-store"})
+        try:
+            await asana_dispatch.complete(state,
+                                          request.query_params.get("code", ""))
+        except DispatchAuthError:
+            return PlainTextResponse("Asana authorization failed", status_code=400,
+                                     headers={"Cache-Control": "no-store"})
+        response = PlainTextResponse("Asana dispatch connected for Andrés.",
+                                     headers={"Cache-Control": "no-store"})
+        response.delete_cookie("asana_dispatch_state", secure=True, samesite="lax")
+        return response
 
     def _health_os_authorized(request):
         return health_os is not None and hmac.compare_digest(request.headers.get("authorization", ""), "Bearer " + config.health_os_ingest_key)
@@ -275,8 +433,7 @@ def build_app(config: Config) -> Starlette:
         + "</urlset>\n")
     llms_txt = (
         "# MissingMCP\n\n"
-        "> Hosted MCP connectors for Claude and other MCP clients — currently a "
-        "Garmin MCP server, with more services on the way. Users sign in once with "
+        "> Hosted MCP connectors for Claude and other MCP clients. Users sign in once with "
         "their own account; the gateway handles OAuth 2.1 (PKCE, dynamic client "
         "registration) and forwards MCP traffic to a per-user upstream.\n\n"
         "## Connectors\n"
@@ -289,8 +446,7 @@ def build_app(config: Config) -> Starlette:
         "- In Claude: Settings → Connectors → Add custom connector → paste the "
         "MCP endpoint URL above.\n\n"
         "## Source\n"
-        "- Gateway: https://github.com/VelkyVenik/missingmcp\n"
-        "- Garmin worker: https://github.com/Taxuspt/garmin_mcp\n")
+        "- Gateway: https://github.com/VelkyVenik/missingmcp\n")
     # Glama connector-directory ownership proof (glama.ai/mcp/connectors):
     # the email must match the operator's Glama account email.
     glama_json = ('{"$schema": "https://glama.ai/mcp/schemas/server.json",\n'
@@ -435,7 +591,8 @@ def build_app(config: Config) -> Starlette:
                         await manager.reap_idle()
                     store.cleanup_expired_codes(conn)
                     store.cleanup_expired_tokens(conn)
-                    _run_data_cleanup(conn, config.orphan_client_ttl, RETIRED_ADAPTERS)
+                    _run_data_cleanup(conn, config.orphan_client_ttl, RETIRED_ADAPTERS,
+                                      config.data_dir)
                     rate.gc()
                     for manager in managers.values():
                         manager.write_snapshot()  # refresh idle_seconds periodically
@@ -475,6 +632,10 @@ def build_app(config: Config) -> Starlette:
         Route("/subscribe", subscribe, methods=["POST"]),
         Route("/suggest", suggest, methods=["POST"]),
         Route("/healthz", healthz, methods=["GET"]),
+        Route("/asana-dispatch/oauth/setup", asana_dispatch_setup, methods=["GET"]),
+        Route("/asana-dispatch/oauth/start", asana_dispatch_start, methods=["POST"]),
+        Route("/asana-dispatch/oauth/callback", asana_dispatch_callback, methods=["GET"]),
+        Route("/asana-dot/event", asana_dot_event, methods=["POST"]),
         Route("/metis/lens-context", metis_lens_context, methods=["POST"]),
         Route("/health-os/ingest", health_os_ingest, methods=["POST"]),
         Route("/health-os/quality", health_os_quality, methods=["GET"]),
@@ -502,10 +663,13 @@ def build_app(config: Config) -> Starlette:
         card = _text(_server_card(a), "application/json")
         routes.append(Route(f"/{a.name}/mcp/.well-known/mcp/server-card.json", card, methods=["GET"]))
         routes.append(Route(f"/.well-known/mcp-server-card/{a.name}", card, methods=["GET"]))
-    # Origin-root card (single-card convention): the first registered adapter.
-    routes.append(Route("/.well-known/mcp/server-card.json",
-                        _text(_server_card(next(iter(adapters.values()))), "application/json"),
-                        methods=["GET"]))
+    # Origin-root card (single-card convention): the first registered public
+    # adapter. The private Metis adapters are never promoted to the root card.
+    public = next((a for a in adapters.values() if not a.name.startswith("metis")), None)
+    if public is not None:
+        routes.append(Route("/.well-known/mcp/server-card.json",
+                            _text(_server_card(public), "application/json"),
+                            methods=["GET"]))
     # Catch-all (must stay last): unknown GET paths get the home page.
     routes.append(Route("/{path:path}", notfound, methods=["GET"]))
     app = Starlette(routes=routes, lifespan=lifespan)
