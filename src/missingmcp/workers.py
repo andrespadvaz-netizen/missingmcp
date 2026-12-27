@@ -43,6 +43,38 @@ class WorkerStartError(Exception):
     pass
 
 
+def purge_garmin_token_files(data_dir: str) -> int:
+    """Delete the plaintext token files the retired Garmin worker materialized at
+    DATA_DIR/users/<key>/tokens/garmin_tokens.json (see WorkerManager._materialize), then
+    drop the directories that end up empty. The DB purge does not reach these.
+    Only that exact filename is removed; symlinked directories are not followed.
+    Returns how many files were deleted."""
+    root = os.path.join(data_dir, "users")
+    if os.path.islink(root) or not os.path.isdir(root):
+        return 0
+    removed = 0
+    for entry in list(os.scandir(root)):
+        if not entry.is_dir(follow_symlinks=False):
+            continue
+        tokens = os.path.join(entry.path, "tokens")
+        if os.path.islink(tokens):
+            continue
+        try:
+            os.remove(os.path.join(tokens, "garmin_tokens.json"))
+            removed += 1
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            # one stuck file must not block the others; the loop retries in 60s
+            log_error("worker-token-purge-failed", error=type(e).__name__)
+        for d in (tokens, entry.path):
+            try:
+                os.rmdir(d)          # refuses non-empty directories
+            except OSError:
+                break
+    return removed
+
+
 @dataclass
 class WorkerHandle:
     key: str

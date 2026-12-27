@@ -132,8 +132,5 @@ def test_verify_ok_and_failure():
 from missingmcp.adapters import build_adapters
 
 
-def test_registry_builds_all_adapters():
-    adapters = build_adapters(CFG)
-    assert set(adapters) == {"garmin"}
-    assert adapters["garmin"].name == "garmin"
-    assert adapters["garmin"].forward.command() == ["uvx", "garmin-mcp"]
+def test_registry_has_no_garmin_without_optional_config():
+    assert build_adapters(CFG) == {}

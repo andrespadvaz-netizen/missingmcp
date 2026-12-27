@@ -58,7 +58,7 @@ def test_home_page(tmp_path):
     r = c.get("/")
     assert r.status_code == 200
     assert "Your data," in r.text                 # hero H1
-    assert 'href="/garmin"' in r.text             # Garmin card links to the subpage
+    assert 'href="/garmin"' not in r.text             # Garmin is retired: no sign-in link
     # Rohlík graduated: official MCP exists, so the card moved to the
     # "No longer missing" section and points at Rohlík directly, not /rohlik.
     assert 'href="/rohlik"' not in r.text
