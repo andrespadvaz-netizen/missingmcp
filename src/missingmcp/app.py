@@ -13,7 +13,7 @@ from starlette.routing import Route
 from starlette.middleware.base import BaseHTTPMiddleware
 from . import backup, report, store, oauth, pages, proxy, security, telemetry
 from .config import load_config, Config
-from .workers import WorkerManager
+from .workers import WorkerManager, purge_garmin_token_files
 from .adapters import build_adapters, RETIRED_ADAPTERS
 from .adapters.base import is_remote, is_local, is_upstream_oauth
 from .log import log
@@ -40,7 +40,7 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
         return resp
 
 
-def _run_data_cleanup(conn, orphan_ttl: int, retired_adapters) -> None:
+def _run_data_cleanup(conn, orphan_ttl: int, retired_adapters, data_dir: str | None = None) -> None:
     """One pass of data-hygiene cleanup, driven from the lifespan loop: fully
     purge any retired adapter's rows, then sweep abandoned OAuth clients (0 tokens,
     older than orphan_ttl). Purge runs first so a retired adapter's clients are
@@ -50,6 +50,11 @@ def _run_data_cleanup(conn, orphan_ttl: int, retired_adapters) -> None:
         counts = store.purge_adapter(conn, name)
         if any(counts.values()):
             log("cleanup-dead-adapter", adapter=name, **counts)
+    # Garmin's worker also left plaintext token files on the volume.
+    if data_dir and "garmin" in retired_adapters:
+        files = purge_garmin_token_files(data_dir)
+        if files:
+            log("cleanup-dead-adapter-files", adapter="garmin", files=files)
     n = store.cleanup_orphan_clients(conn, orphan_ttl)
     if n:
         log("cleanup-orphan-clients", count=n)
@@ -428,8 +433,7 @@ def build_app(config: Config) -> Starlette:
         + "</urlset>\n")
     llms_txt = (
         "# MissingMCP\n\n"
-        "> Hosted MCP connectors for Claude and other MCP clients — currently a "
-        "Garmin MCP server, with more services on the way. Users sign in once with "
+        "> Hosted MCP connectors for Claude and other MCP clients. Users sign in once with "
         "their own account; the gateway handles OAuth 2.1 (PKCE, dynamic client "
         "registration) and forwards MCP traffic to a per-user upstream.\n\n"
         "## Connectors\n"
@@ -442,8 +446,7 @@ def build_app(config: Config) -> Starlette:
         "- In Claude: Settings → Connectors → Add custom connector → paste the "
         "MCP endpoint URL above.\n\n"
         "## Source\n"
-        "- Gateway: https://github.com/VelkyVenik/missingmcp\n"
-        "- Garmin worker: https://github.com/Taxuspt/garmin_mcp\n")
+        "- Gateway: https://github.com/VelkyVenik/missingmcp\n")
     # Glama connector-directory ownership proof (glama.ai/mcp/connectors):
     # the email must match the operator's Glama account email.
     glama_json = ('{"$schema": "https://glama.ai/mcp/schemas/server.json",\n'
@@ -588,7 +591,8 @@ def build_app(config: Config) -> Starlette:
                         await manager.reap_idle()
                     store.cleanup_expired_codes(conn)
                     store.cleanup_expired_tokens(conn)
-                    _run_data_cleanup(conn, config.orphan_client_ttl, RETIRED_ADAPTERS)
+                    _run_data_cleanup(conn, config.orphan_client_ttl, RETIRED_ADAPTERS,
+                                      config.data_dir)
                     rate.gc()
                     for manager in managers.values():
                         manager.write_snapshot()  # refresh idle_seconds periodically
@@ -659,10 +663,13 @@ def build_app(config: Config) -> Starlette:
         card = _text(_server_card(a), "application/json")
         routes.append(Route(f"/{a.name}/mcp/.well-known/mcp/server-card.json", card, methods=["GET"]))
         routes.append(Route(f"/.well-known/mcp-server-card/{a.name}", card, methods=["GET"]))
-    # Origin-root card (single-card convention): the first registered adapter.
-    routes.append(Route("/.well-known/mcp/server-card.json",
-                        _text(_server_card(next(iter(adapters.values()))), "application/json"),
-                        methods=["GET"]))
+    # Origin-root card (single-card convention): the first registered public
+    # adapter. The private Metis adapters are never promoted to the root card.
+    public = next((a for a in adapters.values() if not a.name.startswith("metis")), None)
+    if public is not None:
+        routes.append(Route("/.well-known/mcp/server-card.json",
+                            _text(_server_card(public), "application/json"),
+                            methods=["GET"]))
     # Catch-all (must stay last): unknown GET paths get the home page.
     routes.append(Route("/{path:path}", notfound, methods=["GET"]))
     app = Starlette(routes=routes, lifespan=lifespan)

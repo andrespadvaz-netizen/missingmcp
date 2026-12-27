@@ -57,6 +57,7 @@ packages = ["src/missingmcp"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+markers = ["production_registry: run against the real adapter registry (no test-only garmin)"]
 testpaths = ["tests"]
 filterwarnings = [
     # Upstream deprecation from newer Starlette: its TestClient warns about httpx vs

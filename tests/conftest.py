@@ -383,3 +383,18 @@ class StubLocalAdapter:
 
     def verify(self, blob):
         return "Acme Local"
+
+
+@pytest.fixture(autouse=True)
+def garmin_as_test_adapter(request, monkeypatch):
+    """Garmin is retired in production. The generic worker/OAuth/proxy tests still
+    drive the gateway through it, so register it for them only. Tests marked
+    `production_registry` see the real registry and retired list."""
+    if request.node.get_closest_marker("production_registry"):
+        return
+    from missingmcp import app
+    from missingmcp.adapters.garmin import GarminAdapter
+    real = app.build_adapters
+    monkeypatch.setattr(app, "build_adapters",
+                        lambda cfg: {"garmin": GarminAdapter(cfg), **real(cfg)})
+    monkeypatch.setattr(app, "RETIRED_ADAPTERS", app.RETIRED_ADAPTERS - {"garmin"})
